@@ -1558,8 +1558,9 @@ function Get-UiTree([long]$handle, [int]$depth, [int]$limit) {
     return [ordered]@{ handle = $handle; count = $results.Count; visible = $visible.Count; elements = $results }
 }
 
-# find {handle, text, role?, exact?:false, limit?:20}
-#   -> {ok:true, handle, matches:[{type,name,rect,offscreen,enabled,depth}], truncated, scanned, tookMs}
+# find {handle, text, role?, exact?:false, limit?:20, includeOffscreen?:false}
+#   -> {ok:true, handle, matches:[{type,name,rect,offscreen,enabled,depth}], truncated, skippedOffscreen, scanned, tookMs}
+#   name 超过 160 字截断加「…」。
 #   -> {ok:false, reason:'window-gone'}
 # Chromium 系窗口要套 6–8 层 Group/Pane 才到侧栏的 TreeItem，按 depth 递归的
 # uitree 走不到；FindAll(Descendants) 一次跨进程调用把整棵控件视图拿回来，再在
@@ -1571,6 +1572,9 @@ function Invoke-Find($argsIn) {
     $text = [string]$argsIn.text
     $role = [string]$argsIn.role
     $exact = $argsIn.exact -eq $true
+    # 默认不要屏幕外的元素：聊天窗口里滚出去的整段消息也是 Text，名字就是全文，
+    # 一个「插件」能匹配出几十条上千字的历史消息。要它们时传 includeOffscreen:true。
+    $includeOffscreen = $argsIn.includeOffscreen -eq $true
     $limit = 20
     if ($null -ne $argsIn.limit) { $limit = [Math]::Min([Math]::Max([int]$argsIn.limit, 1), 200) }
     if ([string]::IsNullOrWhiteSpace($text) -and [string]::IsNullOrWhiteSpace($role)) { throw 'find needs text or role' }
@@ -1595,6 +1599,7 @@ function Invoke-Find($argsIn) {
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $found = New-Object System.Collections.ArrayList
     $truncated = $false
+    $skippedOffscreen = 0
     $needle = $text.Trim()
     foreach ($element in $all) {
         $info = $null
@@ -1604,7 +1609,11 @@ function Invoke-Find($argsIn) {
             if ($exact) { if ($name.Trim() -ne $needle) { continue } }
             elseif ($name.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         }
+        $offscreen = $false
+        try { $offscreen = [bool]$info.IsOffscreen } catch { }
+        if ($offscreen -and -not $includeOffscreen) { $skippedOffscreen = $skippedOffscreen + 1; continue }
         if ($found.Count -ge $limit) { $truncated = $true; break }
+        if ($name.Length -gt 160) { $name = $name.Substring(0, 160) + '…' }
         $rx = 0; $ry = 0; $rw = 0; $rh = 0
         try {
             $box = $info.BoundingRectangle
@@ -1626,7 +1635,7 @@ function Invoke-Find($argsIn) {
             type      = ([string]$info.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
             name      = $name
             rect      = [ordered]@{ x = $rx; y = $ry; width = $rw; height = $rh }
-            offscreen = [bool]$info.IsOffscreen
+            offscreen = $offscreen
             enabled   = [bool]$info.IsEnabled
             depth     = $depth
         }
@@ -1637,6 +1646,7 @@ function Invoke-Find($argsIn) {
         handle    = $handle
         matches   = $found
         truncated = $truncated
+        skippedOffscreen = $skippedOffscreen
         scanned   = $all.Count
         tookMs    = [int]$watch.ElapsedMilliseconds
     }

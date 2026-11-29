@@ -3046,8 +3046,12 @@ export function apply(ctx, config) {
         y: Number(match?.rect?.y ?? 0),
         width: Number(match?.rect?.width ?? 0),
         height: Number(match?.rect?.height ?? 0),
+        offscreen: match?.offscreen === true,
+        depth: Number(match?.depth ?? 0),
       }))
-    } catch {
+    } catch (error) {
+      // A misspelt role is the caller's mistake, not a reason to fall back and hide it.
+      if (String(error?.message ?? '').includes('unknown role')) throw error
       return []
     }
   }
