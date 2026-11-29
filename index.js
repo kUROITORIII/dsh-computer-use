@@ -67,7 +67,7 @@ const GUIDANCE = `# Desktop control
 
 The computer_* tools drive this Windows machine's real screen, pointer and keyboard. Use them for anything that lives on screen or inside an application — reading a dialog, operating a program, moving files the user can see, checking that something visual happened. Skip them for writing, reasoning, code and file edits that need no look: every picture costs the user time and tokens.
 
-Details (parameters, costs, return shapes, pitfalls): docs/TOOLS.md in the folder that holds this plugin's index.js (dev machine: D:\DSH工作区\短期\computer-use\docs\TOOLS.md).
+Details (parameters, costs, return shapes, pitfalls): docs/TOOLS.md in the folder that holds this plugin's index.js (dev machine: D:/DSH工作区/短期/computer-use/docs/TOOLS.md).
 
 Pick by task:
 - What does this window offer? computer_look — its UIA control list falls back to OCR, then to a picture. A screenshot is the last resort: canvas, games, apps with no elements.
@@ -1507,6 +1507,34 @@ export function apply(ctx, config) {
       // the right reading of UIA coordinates, and it must be said out loud.
       return { screenX: Math.round(x), screenY: Math.round(y), clamped: false, mapped: false }
     }
+    // A changed-part capture is 1:1 but covers only a slice of the frame, and the
+    // summary tells the model to pass screen pixels. So its numbers are already
+    // absolute: adding screenX here would add the origin a second time, which is the
+    // "seen one place, clicked another" failure this whole path exists to prevent.
+    // A point outside the slice is refused with the bounds printed, because a model
+    // that forgot the origin lands at (0,0)-ish rather than somewhere plausible.
+    if (capture.absolute === true) {
+      const frame = capture.frame ?? { x: capture.screenX, y: capture.screenY, width: capture.screenWidth, height: capture.screenHeight }
+      const ax = Math.round(x)
+      const ay = Math.round(y)
+      if (options.clamp !== true
+        && (ax < frame.x || ay < frame.y
+          || ax > frame.x + frame.width - 1 || ay > frame.y + frame.height - 1)) {
+        throw new Error(
+          `坐标 (${ax}, ${ay}) 不在这一帧里（帧是 ${frame.x},${frame.y} ${frame.width}×${frame.height}）——这次什么都没做。`
+          + `上一张图只是变化的那一块，覆盖 ${capture.crop?.x ?? capture.screenX},${capture.crop?.y ?? capture.screenY} ${capture.imageWidth}×${capture.imageHeight}；`
+          + '坐标要按整帧算：把在图上量到的点加上裁剪原点，或者重新截一张整帧图再给坐标。',
+        )
+      }
+      const absoluteAge = Date.now() - (capture.shotAt ?? capture.at ?? Date.now())
+      if (options.strictAge === true && absoluteAge > settings.coordinateTtlMs && options.allowStale !== true) {
+        throw new Error(
+          `上一张截图是 ${(absoluteAge / 1000).toFixed(1)} 秒前拍的，超过了 ${(settings.coordinateTtlMs / 1000).toFixed(0)} 秒的时效——`
+          + '界面可能已经变了，这次什么都没有做。先重新截一张图再点；如果确认画面没动，给这一步加 allow_stale:true。',
+        )
+      }
+      return { screenX: ax, screenY: ay, clamped: false, mapped: true, ageMs: absoluteAge, absolute: true }
+    }
     const maxX = Math.max(0, capture.imageWidth - 1)
     const maxY = Math.max(0, capture.imageHeight - 1)
     if (options.clamp !== true && (x < 0 || y < 0 || x > maxX || y > maxY)) {
@@ -1742,6 +1770,27 @@ export function apply(ctx, config) {
    * tiny image covered the whole window.
    */
   function reanchorCapture(capture, rect) {
+    // 变化矩形：坐标按整帧算，跟着窗口走的是「裁剪框相对窗口左上角」的偏移，
+    // 不是裁剪框的尺寸。原来这里会把 screenX/Y 覆盖成窗口原点，于是报错里
+    // 说的"这张图覆盖哪里"会变成整窗，指针却按裁剪原点算——两句话对不上。
+    if (capture.absolute === true && capture.crop !== undefined && capture.frame !== undefined) {
+      const dx = capture.crop.x - capture.frame.x
+      const dy = capture.crop.y - capture.frame.y
+      capture.frame = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+      capture.crop = {
+        ...capture.crop,
+        x: rect.x + dx,
+        y: rect.y + dy,
+        frameX: rect.x,
+        frameY: rect.y,
+        frameWidth: rect.width,
+        frameHeight: rect.height,
+      }
+      capture.screenX = capture.crop.x
+      capture.screenY = capture.crop.y
+      capture.at = Date.now()
+      return
+    }
     const regionOffsetX = Number.isInteger(capture.regionOffsetX) ? capture.regionOffsetX : undefined
     capture.screenX = rect.x + (regionOffsetX ?? 0)
     capture.screenY = rect.y + (Number.isInteger(capture.regionOffsetY) ? capture.regionOffsetY : 0)
@@ -2115,6 +2164,10 @@ export function apply(ctx, config) {
       ...crop === undefined
         ? {}
         : {
+            // 这张图的坐标按整帧算（`absolute`），`frame` 是合法范围的来源；
+            // `crop` 只是摘要里怎么讲这张图。
+            absolute: true,
+            frame: { x: crop.frameX, y: crop.frameY, width: crop.frameWidth, height: crop.frameHeight },
             crop: {
               x: crop.x,
               y: crop.y,
