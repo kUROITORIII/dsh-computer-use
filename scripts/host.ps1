@@ -457,6 +457,24 @@ public static class DshPatch
         if (maxX < 0) return new int[] { 0, 0, 0, 0, 0 };
         return new int[] { changed, minX, minY, maxX, maxY };
     }
+
+    // Exact equality of the colour channels of two frames, stopping at the first
+    // difference. This is the "nothing changed at all" test: no threshold, no border.
+    public static bool Same(byte[] a, int strideA, byte[] b, int strideB, int width, int height)
+    {
+        for (int y = 0; y < height; y++)
+        {
+            int rowA = y * strideA;
+            int rowB = y * strideB;
+            for (int x = 0; x < width; x++)
+            {
+                int ia = rowA + x * 4;
+                int ib = rowB + x * 4;
+                if (a[ia] != b[ib] || a[ia + 1] != b[ib + 1] || a[ia + 2] != b[ib + 2]) return false;
+            }
+        }
+        return true;
+    }
 }
 '@
 
@@ -594,19 +612,50 @@ function Get-ProcessNameForWindow([long]$handle) {
 # painted out of it.
 # ---------------------------------------------------------------------------
 
-function Get-SourceBitmap($argsIn) {
-    $handle = 0
-    if ($null -ne $argsIn.handle) { $handle = [long]$argsIn.handle }
-    if ($handle -ne 0) {
-        $box = [DshWin]::VisibleRectOf($handle)
-        if ($null -eq $box) { throw "window $handle no longer exists" }
-        $windowX = [int]$box[0]
-        $windowY = [int]$box[1]
-        $width = [int]$box[2]
-        $height = [int]$box[3]
-        if ($width -lt 8 -or $height -lt 8) { throw "window $handle is minimized or has no drawable area" }
-        $bitmap = New-Object System.Drawing.Bitmap $width, $height
-        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+# 一个窗口的画面，位图的 (0,0) 就是它**可见矩形**的左上角。
+#
+# PrintWindow 是从 GetWindowRect 的原点开始画的，而 GetWindowRect 比用户看得见的
+# 那一块（DWM 的可见矩形）多出一圈隐形的缩放边框：普通窗口左/右/下各 7 px，最大化
+# 窗口四边各 8 px。0.30.32 及以前直接往「可见矩形大小」的位图里打印，于是整张图
+# 向右（最大化时还向下）错开一圈边框——实测 dx=7（普通）/ dx=8,dy=8（最大化），
+# 所有从窗口图量出来的坐标都跟着偏。现在按 GetWindowRect 的尺寸打印，再把可见矩形
+# 裁出来。windowshot、zoom/OCR 的窗口来源、patchdiff 的重拍都走这一个函数，三处
+# 才不会各偏各的。
+#   -> @{ bitmap; x; y; width; height; printed }，x/y/width/height 是可见矩形（屏幕物理像素）
+#   -> $null：窗口不存在
+function Get-WindowBitmap([long]$handle) {
+    $box = [DshWin]::VisibleRectOf($handle)
+    if ($null -eq $box) { return $null }
+    $windowX = [int]$box[0]
+    $windowY = [int]$box[1]
+    $width = [int]$box[2]
+    $height = [int]$box[3]
+    if ($width -lt 8 -or $height -lt 8) { throw "window $handle is minimized or has no drawable area" }
+
+    # 可见矩形在整窗位图里的位置；取不到 GetWindowRect 时当作没有隐形边框。
+    $full = [DshWin]::WindowRectOf($handle)
+    $fullWidth = $width
+    $fullHeight = $height
+    $offsetX = 0
+    $offsetY = 0
+    if ($null -ne $full -and [int]$full[2] -ge $width -and [int]$full[3] -ge $height) {
+        $offsetX = $windowX - [int]$full[0]
+        $offsetY = $windowY - [int]$full[1]
+        # 可见矩形必须整个落在窗口矩形里，否则这两个矩形不是一回事，按老办法处理。
+        if ($offsetX -ge 0 -and $offsetY -ge 0 -and ($offsetX + $width) -le [int]$full[2] -and ($offsetY + $height) -le [int]$full[3]) {
+            $fullWidth = [int]$full[2]
+            $fullHeight = [int]$full[3]
+        } else {
+            $offsetX = 0
+            $offsetY = 0
+        }
+    }
+
+    $printed = $false
+    $whole = New-Object System.Drawing.Bitmap $fullWidth, $fullHeight
+    $bitmap = $null
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($whole)
         $hdc = $graphics.GetHdc()
         try {
             $printed = [DshWin]::PrintWindow([IntPtr]$handle, $hdc, 2)
@@ -614,25 +663,55 @@ function Get-SourceBitmap($argsIn) {
             $graphics.ReleaseHdc($hdc)
             $graphics.Dispose()
         }
-        if (-not $printed) {
-            $copy = [System.Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $copy.CopyFromScreen($windowX, $windowY, 0, 0, $bitmap.Size)
-            } finally {
-                $copy.Dispose()
+        if ($printed) {
+            if ($offsetX -eq 0 -and $offsetY -eq 0 -and $fullWidth -eq $width -and $fullHeight -eq $height) {
+                $bitmap = $whole
+                $whole = $null
+            } else {
+                $visible = New-Object System.Drawing.Rectangle $offsetX, $offsetY, $width, $height
+                $bitmap = $whole.Clone($visible, $whole.PixelFormat)
             }
         }
+    } finally {
+        if ($null -ne $whole) { $whole.Dispose() }
+    }
+    if (-not $printed) {
+        # 有的窗口拒绝 PrintWindow：只要它真的露在屏幕上，拷同一块可见矩形就行。
+        $bitmap = New-Object System.Drawing.Bitmap $width, $height
+        $copy = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $copy.CopyFromScreen($windowX, $windowY, 0, 0, $bitmap.Size)
+        } finally {
+            $copy.Dispose()
+        }
+    }
+    return [ordered]@{
+        bitmap  = $bitmap
+        x       = $windowX
+        y       = $windowY
+        width   = $width
+        height  = $height
+        printed = [bool]$printed
+    }
+}
+
+function Get-SourceBitmap($argsIn) {
+    $handle = 0
+    if ($null -ne $argsIn.handle) { $handle = [long]$argsIn.handle }
+    if ($handle -ne 0) {
+        $shot = Get-WindowBitmap $handle
+        if ($null -eq $shot) { throw "window $handle no longer exists" }
         return [ordered]@{
-            bitmap  = $bitmap
-            x       = $windowX
-            y       = $windowY
-            width   = $width
-            height  = $height
+            bitmap  = $shot.bitmap
+            x       = $shot.x
+            y       = $shot.y
+            width   = $shot.width
+            height  = $shot.height
             kind    = 'window'
             handle  = $handle
             title   = [DshWin]::WindowTitle($handle)
             process = (Get-ProcessNameForWindow $handle)
-            printed = [bool]$printed
+            printed = [bool]$shot.printed
         }
     }
 
@@ -785,10 +864,10 @@ function Invoke-PatchDiff($argsIn) {
                 # 窗口没了或尺寸变了：缓存的局部坐标不再对得上。
                 return [ordered]@{ ok = $false; reason = 'out-of-rect'; captureId = $wantId }
             }
-            $fresh = New-Object System.Drawing.Bitmap ([int]$box[2]), ([int]$box[3])
-            $graphics = [System.Drawing.Graphics]::FromImage($fresh)
-            $hdc = $graphics.GetHdc()
-            try { $null = [DshWin]::PrintWindow([IntPtr]$cache.handle, $hdc, 2) } finally { $graphics.ReleaseHdc($hdc); $graphics.Dispose() }
+            # 和截图时同一个函数：位图原点是可见矩形左上角（见 Get-WindowBitmap）。
+            $reshot = Get-WindowBitmap ([long]$cache.handle)
+            if ($null -eq $reshot) { return [ordered]@{ ok = $false; reason = 'out-of-rect'; captureId = $wantId } }
+            $fresh = $reshot.bitmap
             # 重拍位图的原点是截图当时的窗口左上角，不是缓存块的左上角。
             $freshRect = New-Object System.Drawing.Rectangle ($left - [int]$cache.windowX), ($top - [int]$cache.windowY), $w, $h
         } else {
@@ -1143,6 +1222,26 @@ function Invoke-OcrShot($argsIn) {
     }
 }
 
+# 「画面一点没变」放在这边判（要调用方传 skipUnchanged:true 才启用，不传就和以前一样）。
+# 和上一次同一目标的缓存位图逐像素全等时，回那张缓存的 captureId；调用方据此直接
+# 回 { unchanged:true, captureId, … }：不编码 PNG、不写 outPath、不换缓存。
+#   -> captureId 字符串：没变；$null：变了，或没有可比的缓存。
+# 注意：这时 outPath 上**没有文件**，所以必须是调用方主动要的。可选 cropBase 同 Get-ChangedCrop。
+function Test-FrameUnchanged($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [string]$kind, [long]$handle, $argsIn) {
+    if ($null -eq $argsIn -or $argsIn.skipUnchanged -ne $true) { return $null }
+    $cache = $script:captureCache
+    if ($null -eq $cache) { return $null }
+    if ($cache.kind -ne $kind -or $cache.handle -ne $handle) { return $null }
+    if ($cache.width -ne $width -or $cache.height -ne $height -or $cache.x -ne $x -or $cache.y -ne $y) { return $null }
+    if (-not [string]::IsNullOrEmpty([string]$argsIn.cropBase) -and [string]$argsIn.cropBase -ne [string]$cache.id) { return $null }
+    try {
+        $now = Get-BitmapBytes $bitmap (New-Object System.Drawing.Rectangle 0, 0, $width, $height)
+        $was = Get-BitmapBytes $cache.bitmap (New-Object System.Drawing.Rectangle 0, 0, $width, $height)
+        if ([DshPatch]::Same($was.bytes, $was.stride, $now.bytes, $now.stride, $width, $height)) { return [string]$cache.id }
+    } catch { }
+    return $null
+}
+
 # 只回「变了的那一块」：和上一次同一目标的缓存位图逐像素比，变化面积够小就把变化框
 # （外扩 $pad 像素）裁出来当回图，并带上它在整帧里的原点。
 #   -> $null 表示照旧回整帧（像素全同也走这条，交给 index.js 的 dedupe 分支）。
@@ -1155,9 +1254,18 @@ function Get-ChangedCrop($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [
     if ($cache.handle -ne $handle) { return $null }
     if ($cache.width -ne $width -or $cache.height -ne $height) { return $null }
     if ($cache.x -ne $x -or $cache.y -ne $y) { return $null }
+    # 可选的 cropBase：调用方手里那张图的 captureId。缓存是全进程唯一的一张，别的会话
+    # 截过同一目标就会把它换掉；底图不是调用方见过的那张时，回碎片等于让它看一块没头没尾的图。
+    if (-not [string]::IsNullOrEmpty([string]$argsIn.cropBase) -and [string]$argsIn.cropBase -ne [string]$cache.id) { return $null }
 
     $maxArea = 0.35
     if ($null -ne $argsIn.cropMaxArea) { $maxArea = [double]$argsIn.cropMaxArea }
+    # 整帧回给模型时会缩到 maxWidth 宽，所以「省不省」要跟缩过之后的整帧比，而且裁剪图
+    # 是 1:1 发出去的，自己不能比 maxWidth 还宽（上游会再缩一次，「加原点」就不成立了）。
+    $frameMaxWidth = 0
+    if ($null -ne $argsIn.maxWidth) { $frameMaxWidth = [int]$argsIn.maxWidth }
+    $frameScale = 1.0
+    if ($frameMaxWidth -gt 0 -and $width -gt $frameMaxWidth) { $frameScale = $frameMaxWidth / $width }
     $pad = 24
     if ($null -ne $argsIn.cropPad) { $pad = [int]$argsIn.cropPad }
 
@@ -1174,8 +1282,12 @@ function Get-ChangedCrop($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [
     $cropWidth = $right - $left + 1
     $cropHeight = $bottom - $top + 1
     $frameArea = [double]$width * [double]$height
-    # 变化框本身也要够小，否则裁出来和整帧差不多，白折腾还多一次换算。
-    if (([double]$cropWidth * [double]$cropHeight) -gt ($frameArea * $maxArea)) { return $null }
+    if ($frameMaxWidth -gt 0 -and $cropWidth -gt $frameMaxWidth) { return $null }
+    # 变化框本身也要够小，否则裁出来和整帧差不多，白折腾还多一次换算。门槛按「缩过之后
+    # 的整帧像素数」算：2560 宽的屏缩到 1596 后只剩 39% 的像素，原来按全分辨率面积的 35%
+    # 放行的裁剪图，token 约等于整帧的 90%；3840 宽的屏上甚至比整帧还贵。
+    $sentFramePixels = $frameArea * $frameScale * $frameScale
+    if (([double]$cropWidth * [double]$cropHeight) -gt ($sentFramePixels * $maxArea)) { return $null }
 
     return [ordered]@{
         x            = $x + $left
@@ -1237,6 +1349,34 @@ function Invoke-Screenshot($argsIn) {
         } finally {
             $maskGraphics.Dispose()
             $fill.Dispose()
+        }
+    }
+
+    # 像素和上一张完全一样、调用方又说了不要重复的图：什么都不编码、不落盘。
+    $same = Test-FrameUnchanged $bitmap $bounds.X $bounds.Y $bounds.Width $bounds.Height 'screen' 0 $argsIn
+    if ($null -ne $same) {
+        $bitmap.Dispose()
+        $sameScale = 1.0
+        if ($maxWidth -gt 0 -and $bounds.Width -gt $maxWidth) { $sameScale = $maxWidth / $bounds.Width }
+        $sameForeground = [DshWin]::Foreground()
+        return [ordered]@{
+            unchanged = $true
+            captureId = $same
+            monitor = $monitor
+            screenX = $bounds.X
+            screenY = $bounds.Y
+            screenWidth = $bounds.Width
+            screenHeight = $bounds.Height
+            imageWidth = [int][Math]::Round($bounds.Width * $sameScale)
+            imageHeight = [int][Math]::Round($bounds.Height * $sameScale)
+            monitors = Get-Monitors
+            cursor = [ordered]@{ x = [DshWin]::CursorX(); y = [DshWin]::CursorY() }
+            activeWindow = [ordered]@{
+                handle = $sameForeground
+                title = [DshWin]::WindowTitle($sameForeground)
+                process = (Get-ProcessNameForWindow $sameForeground)
+            }
+            capturedAt = [DateTime]::UtcNow.ToString('o')
         }
     }
 
@@ -1406,7 +1546,14 @@ function Invoke-Scroll($argsIn) {
 function Invoke-Type($argsIn) {
     $text = [string]$argsIn.text
     if ([string]::IsNullOrEmpty($text)) { throw "text must be a non-empty string" }
-    $previous = Get-ClipboardTextSafe
+    # 上一次输入的恢复还挂着时，剪贴板里是我们自己上次打的字，不是用户的东西：
+    # 用户原来的内容接着往下带，否则连打两次就把它弄丢了。
+    if ($null -ne $script:clipRestore) {
+        $previous = $script:clipRestore.previous
+        $script:clipRestore = $null
+    } else {
+        $previous = Get-ClipboardTextSafe
+    }
     Set-ClipboardText $text
     Start-Sleep -Milliseconds 200
     [DshWin]::Key([uint16]17, $false, $false)
@@ -1426,13 +1573,30 @@ function Invoke-Type($argsIn) {
     }
     # Restore late and only if nobody replaced our text: a target that processes
     # Ctrl+V slowly would otherwise paste the restored (stale) clipboard.
+    # 「晚一点」不再是在这里睡 1200 ms（那期间整个 helper 什么都干不了）：记下一笔，
+    # 到点由主循环在空闲时恢复；下一条请求先到的话，见 Complete-ClipboardRestore。
     if ($null -ne $previous -and $previous -ne $text) {
-        Start-Sleep -Milliseconds 1200
-        try {
-            if ((Get-ClipboardTextSafe) -eq $text) { Set-ClipboardText $previous }
-        } catch { }
+        $script:clipRestore = @{ text = $text; previous = $previous; due = [DateTime]::UtcNow.AddMilliseconds(1200) }
     }
     return [ordered]@{ acted = 'type'; characters = $text.Length; submitted = ($argsIn.submit -eq $true) }
+}
+
+# 把 type 借用的剪贴板还给用户。$waitForDue：还没到点就等到点再还（下一条请求要读写
+# 剪贴板、或要按键——可能就是 Ctrl+V——时用）；否则没到点就先不动。
+# 只有剪贴板里仍是我们放的那段字才还，别人已经换过内容就不碰。
+$script:clipRestore = $null
+function Complete-ClipboardRestore([bool]$waitForDue) {
+    $pending = $script:clipRestore
+    if ($null -eq $pending) { return }
+    $remaining = [int]($pending.due - [DateTime]::UtcNow).TotalMilliseconds
+    if ($remaining -gt 0) {
+        if (-not $waitForDue) { return }
+        Start-Sleep -Milliseconds $remaining
+    }
+    $script:clipRestore = $null
+    try {
+        if ((Get-ClipboardTextSafe) -eq $pending.text) { Set-ClipboardText $pending.previous }
+    } catch { }
 }
 
 function Invoke-WindowRect($argsIn) {
@@ -1492,32 +1656,39 @@ function Invoke-WindowShot($argsIn) {
     if ($null -ne $argsIn.maxWidth) { $maxWidth = [int]$argsIn.maxWidth }
     if ([string]::IsNullOrWhiteSpace([string]$argsIn.outPath)) { throw "window capture needs an output path" }
 
-    $box = [DshWin]::VisibleRectOf($handle)
-    if ($null -eq $box) { throw "window $handle no longer exists" }
-    $windowX = [int]$box[0]
-    $windowY = [int]$box[1]
-    $width = [int]$box[2]
-    $height = [int]$box[3]
-    if ($width -lt 8 -or $height -lt 8) { throw "window $handle is minimized or has no drawable area" }
+    # 位图原点 = 可见矩形左上角，隐形边框已经裁掉（见 Get-WindowBitmap）。
+    $shot = Get-WindowBitmap $handle
+    if ($null -eq $shot) { throw "window $handle no longer exists" }
+    $bitmap = $shot.bitmap
+    $windowX = [int]$shot.x
+    $windowY = [int]$shot.y
+    $width = [int]$shot.width
+    $height = [int]$shot.height
+    $printOk = [bool]$shot.printed
 
-    $bitmap = New-Object System.Drawing.Bitmap $width, $height
-    $printOk = $false
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $hdc = $graphics.GetHdc()
-    try {
-        $printOk = [DshWin]::PrintWindow([IntPtr]$handle, $hdc, 2)
-    } finally {
-        $graphics.ReleaseHdc($hdc)
-        $graphics.Dispose()
-    }
-    if (-not $printOk) {
-        # Some windows refuse PrintWindow; a screen copy of the same rectangle works
-        # whenever the window is actually visible.
-        $copy = [System.Drawing.Graphics]::FromImage($bitmap)
-        try {
-            $copy.CopyFromScreen($windowX, $windowY, 0, 0, $bitmap.Size)
-        } finally {
-            $copy.Dispose()
+    $scale = 1.0
+    if ($maxWidth -gt 0 -and $width -gt $maxWidth) { $scale = $maxWidth / $width }
+    $imageWidth = [int][Math]::Round($width * $scale)
+    $imageHeight = [int][Math]::Round($height * $scale)
+
+    # 像素和上一张完全一样、调用方又说了不要重复的图：什么都不编码、不落盘。
+    $same = Test-FrameUnchanged $bitmap $windowX $windowY $width $height 'window' $handle $argsIn
+    if ($null -ne $same) {
+        $bitmap.Dispose()
+        return [ordered]@{
+            unchanged   = $true
+            captureId   = $same
+            handle      = $handle
+            x           = $windowX
+            y           = $windowY
+            width       = $width
+            height      = $height
+            imageWidth  = $imageWidth
+            imageHeight = $imageHeight
+            title       = [DshWin]::WindowTitle($handle)
+            process     = (Get-ProcessNameForWindow $handle)
+            printed     = [bool]$printOk
+            capturedAt  = [DateTime]::UtcNow.ToString('o')
         }
     }
 
@@ -1715,8 +1886,37 @@ function Invoke-Find($argsIn) {
         if ($null -eq $wanted) { throw "find: unknown role '$role' (use a UIA ControlType name such as TreeItem, Button, ListItem)" }
         $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), $wanted
     }
-    $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    # 属性随 FindAll 那一次跨进程调用一起带回来（CacheRequest）。原来是先拿元素、再对
+    # 每个元素逐项读 Name / IsOffscreen / BoundingRectangle / ControlType / IsEnabled，
+    # 每读一项一次跨进程往返，元素上千时时间全花在这上面。缓存建不起来就退回逐项读。
+    $all = $null
+    $cached = $false
+    try {
+        $request = New-Object System.Windows.Automation.CacheRequest
+        $request.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+        $request.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+        $request.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+        $request.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+        $request.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+        $request.TreeScope = [System.Windows.Automation.TreeScope]::Element
+        # Full：元素仍是活引用，下面算 depth 时还要拿它去问父节点。
+        $request.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+        $activation = $request.Activate()
+        try {
+            $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        } finally {
+            $activation.Dispose()
+        }
+        $cached = $true
+    } catch {
+        $all = $null
+        $cached = $false
+    }
+    if ($null -eq $all) { $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) }
 
+    # depth 只用于诊断「uitree 为什么走不到」，每个命中要往上问十几次父节点。
+    # 默认照旧算（返回形状不变）；调用方不需要时传 depth:false，那一项就回 0。
+    $wantDepth = $argsIn.depth -ne $false
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $found = New-Object System.Collections.ArrayList
     $truncated = $false
@@ -1724,7 +1924,8 @@ function Invoke-Find($argsIn) {
     $needle = $text.Trim()
     foreach ($element in $all) {
         $info = $null
-        try { $info = $element.Current } catch { continue }
+        if ($cached) { try { $info = $element.Cached } catch { $info = $null } }
+        if ($null -eq $info) { try { $info = $element.Current } catch { continue } }
         $name = [string]$info.Name
         if ($needle.Length -gt 0) {
             if ($exact) { if ($name.Trim() -ne $needle) { continue } }
@@ -1743,14 +1944,14 @@ function Invoke-Find($argsIn) {
         } catch { }
         # 深度只为诊断「uitree 为什么走不到」：往上数到窗口为止，封顶 32。
         $depth = 0
-        try {
+        if ($wantDepth) { try {
             $node = $element
             while ($depth -lt 32) {
                 $node = $walker.GetParent($node)
                 $depth = $depth + 1
                 if ($null -eq $node -or [System.Windows.Automation.Automation]::Compare($node, $window)) { break }
             }
-        } catch { }
+        } catch { } }
         # 先建好再 Add：写在方法参数里时，-replace 的逗号会被当成参数分隔符。
         $entry = [ordered]@{
             type      = ([string]$info.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
@@ -1960,36 +2161,34 @@ function Invoke-UiAct($argsIn) {
     $handle = [long]$argsIn.handle
     $path = [string]$argsIn.path
     $action = [string]$argsIn.action
-    $tree = Get-UiTree $handle 12 400
-    $target = $null
-    foreach ($element in $tree.elements) {
-        if ([string]$element.path -eq $path) { $target = $element; break }
-    }
-    if ($null -eq $target) { throw "这个元素不在当前窗口里（可能界面已经变了），请重新列出元素树" }
-
+    # 路径就是「从窗口根开始，每层第几个孩子」（uitree 用 ControlViewWalker 这么编的），
+    # 所以照着它一层层走下去即可：第一个孩子，再往右数 N 个兄弟。0.30.32 及以前先
+    # Get-UiTree 12 400 把整棵树（每个元素还要问 5 个模式）读一遍确认路径存在，再整树
+    # 递归一遍找到它——两遍全树只为了走一条已知的路。
+    $gone = "这个元素不在当前窗口里（可能界面已经变了），请重新列出元素树"
+    if ($path -notmatch '^0(/\d+)*$') { throw $gone }
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle)
+    if ($null -eq $root) { throw $gone }
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $node = $null
-    $walk = $null
-    $walk = {
-        param($element, [string]$currentPath, [int]$level)
-        if ($null -ne $node) { return }
-        if ($level -gt 12) { return }
-        if ($currentPath -eq $path) { $script:uiFound = $element; return }
-        try { $child = $walker.GetFirstChild($element) } catch { return }
-        $position = 0
-        while ($null -ne $child) {
-            & $walk $child ("$currentPath/$position") ($level + 1)
-            if ($null -ne $script:uiFound) { return }
-            try { $child = $walker.GetNextSibling($child) } catch { break }
-            $position = $position + 1
+    $node = $root
+    $segments = @($path.Split('/'))
+    for ($s = 1; $s -lt $segments.Count -and $null -ne $node; $s++) {
+        $wanted = [int]$segments[$s]
+        $child = $null
+        try { $child = $walker.GetFirstChild($node) } catch { $child = $null }
+        for ($i = 0; $i -lt $wanted -and $null -ne $child; $i++) {
+            try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
         }
+        $node = $child
     }
-    $script:uiFound = $null
-    & $walk $root '0' 0
-    $node = $script:uiFound
-    $script:uiFound = $null
-    if ($null -eq $node) { throw "这个元素不在当前窗口里（可能界面已经变了），请重新列出元素树" }
+    if ($null -eq $node) { throw $gone }
+    # 结果里的 name / type、以及「不支持这个动作」时列出的可用动作，原来取自那遍全树；
+    # 现在直接问这一个元素，字段照旧。
+    $target = [ordered]@{ name = ''; type = ''; patterns = @() }
+    try {
+        $target.name = [string]$node.Current.Name
+        $target.type = ([string]$node.Current.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
+    } catch { throw $gone }
 
     # A path is a position in the tree, not an identity: when the UI shifts, the
     # same path can land on a different control, and activating it silently does
@@ -2082,7 +2281,10 @@ function Invoke-UiAct($argsIn) {
             $acted = 'click'
         }
     }
-    if ($acted -eq 'none') { throw "这个元素不支持所要执行的动作（可用：$([string]::Join(', ', $target.patterns))）" }
+    if ($acted -eq 'none') {
+        try { $target.patterns = @(Get-UiElementPatterns $node) } catch { $target.patterns = @() }
+        throw "这个元素不支持所要执行的动作（可用：$([string]::Join(', ', $target.patterns))）"
+    }
     Start-Sleep -Milliseconds 150
     $result = [ordered]@{ acted = $acted; handle = $handle; path = $path; name = $target.name; type = $target.type }
     if ($acted -eq 'type') {
@@ -2416,6 +2618,11 @@ function Invoke-Windows($nullArgs) {
 function Invoke-Request($request) {
     $op = [string]$request.op
     $argsIn = $request.args
+    # type 留下的剪贴板恢复：要碰剪贴板或按键的请求必须先看到用户原来的内容，所以等到点
+    # 还完再做；type 自己会接着带（见 Invoke-Type）；其余请求只在已经到点时顺手还掉。
+    if ($null -ne $script:clipRestore -and $op -ne 'type') {
+        Complete-ClipboardRestore ($op -eq 'clipboard' -or $op -eq 'key')
+    }
     # Everything that moves the pointer, presses a key, takes the foreground, or
     # acts on a control is input. Reading (screenshots, trees, windows) is not.
     if ($script:paused -and @('click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus', 'dock') -contains $op) {
@@ -2598,9 +2805,21 @@ Write-Response ([ordered]@{ ready = $true; platform = 'win32'; dpi = $dpiMode; p
 # （0.30.22 起这里有过一次启动预热：对前台窗口中心 FromPoint 一次。实测无效——
 #  Chromium 的命中失手是间歇性的，不是「建一次树就好」，已删。治法见 Get-HitAt 的就地重问。）
 
+$script:pendingLine = $null
 while ($true) {
-    $line = $script:stdinReader.ReadLine()
-    if ($null -eq $line) { break }
+    # 读下一行请求。有剪贴板恢复挂着时不能一直堵在读上：等到它到点还没有请求来，
+    # 就先把剪贴板还了再继续等（同一个线程做，剪贴板要求 STA）。
+    if ($null -eq $script:pendingLine) { $script:pendingLine = $script:stdinReader.ReadLineAsync() }
+    if ($null -ne $script:clipRestore) {
+        $idleMs = [int]($script:clipRestore.due - [DateTime]::UtcNow).TotalMilliseconds
+        if ($idleMs -lt 0) { $idleMs = 0 }
+        $arrived = $false
+        try { $arrived = $script:pendingLine.Wait($idleMs) } catch { $arrived = $true }
+        if (-not $arrived) { Complete-ClipboardRestore $true }
+    }
+    $line = $script:pendingLine.GetAwaiter().GetResult()
+    $script:pendingLine = $null
+    if ($null -eq $line) { Complete-ClipboardRestore $true; break }
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     $id = $null
     try {
