@@ -1690,12 +1690,44 @@ function Get-HitAncestors($element, [int]$limit) {
     return , $list.ToArray()
 }
 
-function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false) {
+# Chromium 系窗口（DSH 自己就是）的命中测试偶尔「失手」：某次 FromPoint 只回一个
+# 盖满整个窗口的容器，同一点紧接着再问一次就是真控件。实测（DSH 刚重启和平时都有）：
+# 失手是间歇性的，同一个客户端里热了之后空闲 5 秒又会失手一次；预热（FromHandle、
+# 启动时 FromPoint）都治不了。能治的只有就地重问：间隔 20 ms、60 ms、250 ms 的
+# 第二次都拿到了真控件。所以：命中矩形 ≥ 所在顶层窗口可见面积的 90% 时，隔 20 ms
+# 重问，最多 2 次。真的点在空白处时多花约 40 ms；吸附的环形探测（多点）不走这条，
+# 失手的大容器本来就会被吸附的尺寸上限滤掉。
+function Test-HitCoversWindow($element, [int]$x, [int]$y) {
+    try {
+        $box = $element.Current.BoundingRectangle
+        if ($null -eq $box -or [double]::IsNaN($box.Width) -or $box.Width -le 0) { return $false }
+        $root = [DshWin]::RootAt($x, $y)
+        if ($root -eq 0) { return $false }
+        $win = [DshWin]::VisibleRectOf($root)
+        if ($null -eq $win -or [int]$win[2] -le 0 -or [int]$win[3] -le 0) { return $false }
+        return ($box.Width * $box.Height) -ge (0.9 * [double]$win[2] * [double]$win[3])
+    } catch { return $false }
+}
+
+function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false, [bool]$retryCold = $false) {
     Initialize-Uia
     $point = New-Object System.Windows.Point ([double]$x), ([double]$y)
     # 辅助进程是 STA 启动的（host.js 传了 -Sta），UIA 客户端要求这个线程模型。
     $element = [System.Windows.Automation.AutomationElement]::FromPoint($point)
     if ($null -eq $element) { throw "屏幕点 ($x, $y) 上取不到 UI 自动化元素" }
+    $coldRetries = 0
+    $coldStill = $false
+    if ($retryCold -and (Test-HitCoversWindow $element $x $y)) {
+        $coldStill = $true
+        while ($coldRetries -lt 2) {
+            Start-Sleep -Milliseconds 20
+            $coldRetries = $coldRetries + 1
+            $again = $null
+            try { $again = [System.Windows.Automation.AutomationElement]::FromPoint($point) } catch { }
+            if ($null -ne $again) { $element = $again }
+            if (-not (Test-HitCoversWindow $element $x $y)) { $coldStill = $false; break }
+        }
+    }
     $current = $element.Current
     $kind = ([string]$current.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
     # 元素矩形与所在窗口：调用方靠它把「点在哪」变成「点到了哪个控件的哪个位置」，
@@ -1728,6 +1760,9 @@ function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false) {
         window      = $windowTitle
     }
     if ($withAncestors) { $hit.ancestors = Get-HitAncestors $element 2 }
+    # 只有真的重问过才带这两个字段：coldRetries=重问了几次，coldStill=问完仍是整窗容器
+    # （真空白处，或树确实没好——调用方据此说「没做落点核对」）。
+    if ($coldRetries -gt 0) { $hit.coldRetries = $coldRetries; $hit.coldStill = $coldStill }
     return $hit
 }
 
@@ -1759,7 +1794,8 @@ function Invoke-Hit($argsIn) {
         }
         return [ordered]@{ count = $hits.Count; hits = $hits }
     }
-    $single = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) $withAncestors
+    # 单点命中（落点核对、瞄准点、结果行）失手的代价最高，这里重问；多点（吸附环形探测）不重问。
+    $single = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) $withAncestors $true
     $single.ok = $true
     return $single
 }
@@ -2340,7 +2376,7 @@ function Invoke-Request($request) {
                 # 模型据此以为没点中，会再点一次，重复触发动作。
                 $hitAfter = $null
                 # 穿透状态下只有这一次机会读到下面是谁，所以 click 也认 ancestors:true。
-                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) ($argsIn.ancestors -eq $true) } catch { }
+                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) ($argsIn.ancestors -eq $true) $true } catch { }
                 if ($result -is [System.Collections.IDictionary]) {
                     $result['slipped'] = $true
                     if ($null -ne $hitBefore) { $result['hitBefore'] = $hitBefore }
@@ -2438,21 +2474,8 @@ function Write-Response($payload) {
 
 Write-Response ([ordered]@{ ready = $true; platform = 'win32'; dpi = $dpiMode; pid = $PID })
 
-# 预热：Chromium 系窗口的无障碍树是第一次有 UIA 客户端来问时才建的，建好之前
-# FromPoint 只回一个盖满全窗的无名 Group——吸附和落点核对都会读错。启动时对前台
-# 窗口中心先问一次，让它开始建树。只读、失败就吞，不影响任何 op。
-try {
-    Initialize-Uia
-    $warmHandle = [DshWin]::Foreground()
-    if ($warmHandle -ne 0) {
-        $warmBox = [DshWin]::VisibleRectOf($warmHandle)
-        if ($null -ne $warmBox -and [int]$warmBox[2] -gt 0 -and [int]$warmBox[3] -gt 0) {
-            $warmX = [int]$warmBox[0] + [int]([int]$warmBox[2] / 2)
-            $warmY = [int]$warmBox[1] + [int]([int]$warmBox[3] / 2)
-            $null = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point ([double]$warmX), ([double]$warmY)))
-        }
-    }
-} catch { }
+# （0.30.22 起这里有过一次启动预热：对前台窗口中心 FromPoint 一次。实测无效——
+#  Chromium 的命中失手是间歇性的，不是「建一次树就好」，已删。治法见 Get-HitAt 的就地重问。）
 
 while ($true) {
     $line = $script:stdinReader.ReadLine()

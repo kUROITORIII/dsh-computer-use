@@ -1765,7 +1765,16 @@ export function apply(ctx, config) {
    * that its keystroke or click was aimed by the plugin, not by where it had just
    * clicked.
    */
+  /**
+   * Whether the last alignWindowTarget() actually brought its window to the front.
+   * Diagnostic only: it is what separates "the tree was cold because this call
+   * changed the focus" from "cold because nobody had queried it since a restart".
+   */
+  let lastAlignChanged = false
+  /** Per-process click counter, so the first clicks after a restart can be filtered out. */
+  let clickSeq = 0
   async function alignWindowTarget(exec) {
+    lastAlignChanged = false
     const capture = captures.get(exec.agent?.id ?? '')
     if (capture === undefined || capture.kind !== 'window' || !Number.isInteger(capture.handle)) return ''
     if (!settings.activateBeforeActing) return ''
@@ -1778,6 +1787,7 @@ export function apply(ctx, config) {
         reanchorCapture(capture, rect)
       }
       if (focus?.wasForeground === true) return ''
+      lastAlignChanged = true
       return ` (the input went to 「${(capture.title || 'window').slice(0, 40)}」, which was brought to the front first)`
     } catch { return '' }
   }
@@ -3014,6 +3024,9 @@ export function apply(ctx, config) {
       if (typeof value[key] === 'string' && value[key].trim().length > 0) spec[key] = value[key].trim()
     }
     if (Number.isInteger(value.window)) spec.window = value.window
+    // Whitelisted like the rest: a key the schema accepts but this function drops
+    // would be a parameter that silently does nothing.
+    if (value.exact === true) spec.exact = true
     return Object.keys(spec).length > 0 ? spec : undefined
   }
 
@@ -3029,16 +3042,18 @@ export function apply(ctx, config) {
    * helper does not have the `find` op yet (an older install) so the caller can fall
    * back to the depth walk.
    */
-  async function findControlsByName(handle, text, role) {
+  async function findControlsByName(handle, text, role, exact = false) {
     try {
       const result = await host.request('find', {
         handle,
         text,
         ...role.length > 0 ? { role } : {},
+        ...exact ? { exact: true } : {},
         limit: 40,
       }, 6_000)
       const matches = Array.isArray(result?.matches) ? result.matches : []
-      return matches.map((match, index) => ({
+      // A 0×0 element would create a phantom "3 matches" tie, or a click at (0,0).
+      const rows = matches.map((match, index) => ({
         path: typeof match?.path === 'string' && match.path.length > 0 ? match.path : `find:${index}`,
         type: String(match?.type ?? ''),
         name: String(match?.name ?? ''),
@@ -3048,11 +3063,12 @@ export function apply(ctx, config) {
         height: Number(match?.rect?.height ?? 0),
         offscreen: match?.offscreen === true,
         depth: Number(match?.depth ?? 0),
-      }))
+      })).filter(row => row.width > 0 && row.height > 0)
+      return { rows, scanned: Number(result?.scanned ?? 0) }
     } catch (error) {
       // A misspelt role is the caller's mistake, not a reason to fall back and hide it.
       if (String(error?.message ?? '').includes('unknown role')) throw error
-      return []
+      return { rows: [], scanned: 0 }
     }
   }
   async function resolveTarget(spec, exec) {
@@ -3072,28 +3088,52 @@ export function apply(ctx, config) {
     const wantText = typeof spec.text === 'string' ? spec.text.toLowerCase() : ''
     const wantRole = typeof spec.role === 'string' ? spec.role : ''
     const wantPath = typeof spec.path === 'string' ? spec.path : ''
+    // `find` reports no UIA path, so its rows carry a `find:N` placeholder. Copying
+    // that back as a path skips `find` entirely and always fails inside `uitree`.
+    if (wantPath.startsWith('find:')) {
+      throw new Error(`path「${wantPath}」是搜结果的占位编号，不是真路径，任何窗口里都对不上。`
+        + '改给 text（可加 role 或 exact:true），让插件重新搜一次。')
+    }
     const describeElement = (element) => `[${element.path}] ${element.type}「${element.name}」@${element.x},${element.y} ${element.width}×${element.height}`
     // Ask the host to search the WHOLE subtree by name first. Chromium (every Electron
     // app, DSH included) keeps its controls far below the panes: the DSH window really
     // holds 663 elements and 10 TreeItems, while a depth-limited uitree walk returns
     // only Pane/Window nodes — so "target: 插件" used to answer "not found" while a
     // FromPoint hit on the same pixels returned TreeItem「插件」.
-    let rows = wantText.length > 0 && wantPath.length === 0
-      ? await findControlsByName(handle, wantText, wantRole)
-      : []
+    let rows = []
+    let scanned = 0
+    if (wantText.length > 0 && wantPath.length === 0) {
+      const found = await findControlsByName(handle, wantText, wantRole, spec.exact === true)
+      rows = found.rows
+      scanned = found.scanned
+      // A cold accessibility tree makes `find` scan almost nothing, and falling back
+      // then reports "it is not in this window" about something that is. One short
+      // retry costs ~120 ms only on the miss path.
+      if (rows.length === 0) {
+        await new Promise(resolve => setTimeout(resolve, 120))
+        const again = await findControlsByName(handle, wantText, wantRole, spec.exact === true)
+        rows = again.rows
+        scanned = Math.max(scanned, again.scanned)
+      }
+    }
     if (rows.length === 0) {
       const tree = await host.request('uitree', { handle, depth: 12, limit: 800 }, 8_000)
       const elements = Array.isArray(tree?.elements) ? tree.elements : []
       rows = elements.filter((element) => {
         if (element.offscreen === true || element.width <= 0 || element.height <= 0) return false
         if (wantPath.length > 0 && element.path !== wantPath) return false
-        if (wantRole.length > 0 && element.type !== wantRole) return false
+        // `find` matches the role case-insensitively; the fallback must agree, or
+        // role:"treeitem" hits through one path and misses through the other.
+        if (wantRole.length > 0 && String(element.type ?? '').toLowerCase() !== wantRole.toLowerCase()) return false
         if (wantText.length > 0 && !String(element.name ?? '').toLowerCase().includes(wantText)) return false
         return true
       })
       if (rows.length === 0) {
         const sample = elements.slice(0, 6).map(element => `${element.type}「${element.name}」`).join(' ')
-        throw new Error(`target 「${spec.text ?? spec.path ?? spec.role}」在窗口 ${handle} 里找不到${sample.length > 0 ? `；它现有：${sample}` : ''}。`
+        const probe = wantText.length > 0 && wantPath.length === 0
+          ? `（整棵子树搜了一遍，只扫到 ${scanned} 个元素${scanned < 200 ? '——这么少通常是无障碍树还没建好' : ''}）`
+          : ''
+        throw new Error(`target 「${spec.text ?? spec.path ?? spec.role}」在窗口 ${handle} 里找不到${probe}${sample.length > 0 ? `；它现有：${sample}` : ''}。`
           + '可以先用 computer_look 看控件名，或改用坐标点。')
       }
     }
@@ -3102,11 +3142,23 @@ export function apply(ctx, config) {
     // before refusing; only a real tie (two separate buttons) is ambiguous.
     const interactive = rows.filter((element) => CONTROL_HIT_TYPES.has(element.type) || IDEMPOTENT_HIT_TYPES.has(element.type))
     const pool = interactive.length > 0 ? interactive : rows
+    let one = pool[0]
     if (pool.length > 1) {
-      throw new Error(`target 命中 ${pool.length} 个元素，拒绝猜：\n${pool.slice(0, 8).map(describeElement).join('\n')}\n`
-        + '把 role 或更完整的 text 说清楚，或直接给 path。')
+      // When exactly one control's NAME is the search text itself, that is the one
+      // meant: "插件" should reach the plugin button even though five controls carry
+      // the word inside a longer name. Two elements named identically stay a refusal.
+      const exactName = wantText.length > 0
+        ? pool.filter((element) => String(element.name ?? '').trim().toLowerCase() === wantText)
+        : []
+      if (exactName.length === 1) {
+        one = exactName[0]
+      } else {
+        const hint = scanned > 0
+          ? '把 role、更完整的 text 或 exact:true 说清楚。'
+          : '把 role、更完整的 text 或 exact:true 说清楚（path 只对 computer_look 列出的条目有效）。'
+        throw new Error(`target 命中 ${pool.length} 个元素，拒绝猜：\n${pool.slice(0, 8).map(describeElement).join('\n')}\n${hint}`)
+      }
     }
-    const one = pool[0]
     return {
       rect: { x: one.x, y: one.y, width: one.width, height: one.height },
       type: one.type,
@@ -3466,6 +3518,7 @@ export function apply(ctx, config) {
           role: { type: 'string', description: 'ControlType, e.g. Button, CheckBox, MenuItem, TabItem.' },
           path: { type: 'string', description: 'Exact control path from computer_look / computer_ui list.' },
           window: { type: 'integer', description: 'Window handle to search; defaults to the last captured window, else the foreground window.' },
+          exact: { type: 'boolean', description: 'Match the whole control name instead of a substring (Electron apps often name a row by every button inside it).' },
         },
       },
       dx: {
@@ -3535,6 +3588,8 @@ export function apply(ctx, config) {
       let expected
       let expectedLabel = ''
       let snappedNote = ''
+      /** Snap was computed but deliberately not applied (would have moved onto a neighbour). */
+      let snapSuppressed = false
       let input = {}
       /** 瞄准点下命中的元素名：纯坐标点击没有 target/anchor 时，护栏只剩这一条线索。 */
       let aimedName = ''
@@ -3588,21 +3643,36 @@ export function apply(ctx, config) {
           let coversWhole = aimedRect !== undefined && shotArea > 0
             && aimedRect.width * aimedRect.height >= shotArea * 0.9
           if (coversWhole) {
-            // Chromium answers the very first FromPoint of a rebuild with the window
-            // root. Retry the same point once: the answer is usually there ~100 ms
-            // later, and a landing check that silently never runs is worse than 250 ms.
-            await new Promise(resolve => setTimeout(resolve, 250))
-            aimedHit = await probeHit(mapped.screenX, mapped.screenY)
-            aimedRect = hitRect(aimedHit)
-            aimedKind = String(aimedHit?.controlType ?? '')
-            aimedName = hitLabel(aimedHit)
-            coversWhole = aimedRect !== undefined && shotArea > 0
-              && aimedRect.width * aimedRect.height >= shotArea * 0.9
+            // Chromium answers the first FromPoint of a rebuild with the window root.
+            // Measured recovery is on the NEXT probe (sometimes 20 ms later), so short
+            // steps beat one fixed wait: same worst case, more chances to get a real hit.
+            for (let attempt = 0; attempt < 3 && coversWhole; attempt += 1) {
+              await new Promise(resolve => setTimeout(resolve, 60))
+              aimedHit = await probeHit(mapped.screenX, mapped.screenY)
+              aimedRect = hitRect(aimedHit)
+              aimedKind = String(aimedHit?.controlType ?? '')
+              aimedName = hitLabel(aimedHit)
+              coversWhole = aimedRect !== undefined && shotArea > 0
+                && aimedRect.width * aimedRect.height >= shotArea * 0.9
+            }
           }
           if (coversWhole) treeLooksCold = true
           const aimedIsControl = aimedRect !== undefined && !coversWhole
             && !['Window', 'Pane', 'Document', 'Group', 'Custom'].includes(aimedKind)
-          const snap = await snapPoint(mapped.screenX, mapped.screenY)
+          let snap = await snapPoint(mapped.screenX, mapped.screenY)
+          // Never pull a click from one real control onto a DIFFERENT one. On a dense
+          // toolbar (controls ~30 px apart) the 24 px snap radius lands on the
+          // neighbour, and by the time the note says so the click has already fired.
+          // Aiming at empty space next to a control still snaps — that is the intent.
+          if (snap !== undefined && aimedIsControl) {
+            const sameRect = aimedRect.x === snap.rect.x && aimedRect.y === snap.rect.y
+              && aimedRect.width === snap.rect.width && aimedRect.height === snap.rect.height
+            if (!sameRect) {
+              snappedNote = `\n⚠ 瞄准点下已经有 ${hitLabel(aimedHit)}，而吸附目标是 ${snap.label}——不是同一个元素，所以这次没有吸附，按瞄准点走。`
+              snapSuppressed = true
+              snap = undefined
+            }
+          }
           if (snap !== undefined) {
             const offsetX = snap.x - mapped.screenX
             const offsetY = snap.y - mapped.screenY
@@ -3676,7 +3746,8 @@ export function apply(ctx, config) {
         : await probeHit(mapped.screenX, mapped.screenY, true)
       const notes = []
       if (treeLooksCold) {
-        notes.push('⚠ 这一点上无障碍树还没建好（命中返回的是盖满窗口的容器），这一下没有做落点核对；要确认结果就截图看。')
+        notes.push('⚠ 这一点上无障碍树还没建好（命中返回的是盖满窗口的容器），这一下没有做落点核对；要确认结果就截图看。'
+          + `对齐：${lastAlignChanged ? '这次把窗口切到了前台' : '本来就在前台'}。`)
       }
       const hitInteractive = CONTROL_HIT_TYPES.has(hit?.controlType ?? '')
         || IDEMPOTENT_HIT_TYPES.has(hit?.controlType ?? '')
@@ -3738,8 +3809,11 @@ export function apply(ctx, config) {
         requested: { x: mapped.screenX, y: mapped.screenY },
         landed,
         hit: finalHit === undefined ? undefined : { type: finalHit.controlType, name: finalHit.name, window: finalHit.window },
-        snapped: snappedNote.length > 0,
+        snapped: snappedNote.length > 0 && !snapSuppressed,
         retried,
+        aligned: lastAlignChanged,
+        clickSeq: clickSeq += 1,
+        cold: treeLooksCold,
         ageMs: mapped.ageMs ?? 0,
         tookMs: Number.isInteger(first?.tookMs) ? first.tookMs : undefined,
       })
