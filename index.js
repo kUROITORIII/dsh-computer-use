@@ -3022,6 +3022,35 @@ export function apply(ctx, config) {
    * Multiple matches are refused with the list: picking the first one is exactly
    * how the wrong button gets pressed.
    */
+  /**
+   * Find controls by name through the host's whole-subtree search.
+   *
+   * Returns the same row shape the uitree walk produces, or an empty list when the
+   * helper does not have the `find` op yet (an older install) so the caller can fall
+   * back to the depth walk.
+   */
+  async function findControlsByName(handle, text, role) {
+    try {
+      const result = await host.request('find', {
+        handle,
+        text,
+        ...role.length > 0 ? { role } : {},
+        limit: 40,
+      }, 6_000)
+      const matches = Array.isArray(result?.matches) ? result.matches : []
+      return matches.map((match, index) => ({
+        path: typeof match?.path === 'string' && match.path.length > 0 ? match.path : `find:${index}`,
+        type: String(match?.type ?? ''),
+        name: String(match?.name ?? ''),
+        x: Number(match?.rect?.x ?? 0),
+        y: Number(match?.rect?.y ?? 0),
+        width: Number(match?.rect?.width ?? 0),
+        height: Number(match?.rect?.height ?? 0),
+      }))
+    } catch {
+      return []
+    }
+  }
   async function resolveTarget(spec, exec) {
     const capture = captures.get(exec.agent?.id ?? '')
     let handle = Number.isInteger(spec.window) ? spec.window : undefined
@@ -3036,23 +3065,33 @@ export function apply(ctx, config) {
     if (!Number.isInteger(handle) || handle <= 0) {
       throw new Error('target 需要知道在哪个窗口里找：先截一张目标窗口的图，或给 target.window 一个句柄。')
     }
-    const tree = await host.request('uitree', { handle, depth: 12, limit: 800 }, 8_000)
-    const elements = Array.isArray(tree?.elements) ? tree.elements : []
     const wantText = typeof spec.text === 'string' ? spec.text.toLowerCase() : ''
     const wantRole = typeof spec.role === 'string' ? spec.role : ''
     const wantPath = typeof spec.path === 'string' ? spec.path : ''
-    const rows = elements.filter((element) => {
-      if (element.offscreen === true || element.width <= 0 || element.height <= 0) return false
-      if (wantPath.length > 0 && element.path !== wantPath) return false
-      if (wantRole.length > 0 && element.type !== wantRole) return false
-      if (wantText.length > 0 && !String(element.name ?? '').toLowerCase().includes(wantText)) return false
-      return true
-    })
     const describeElement = (element) => `[${element.path}] ${element.type}「${element.name}」@${element.x},${element.y} ${element.width}×${element.height}`
+    // Ask the host to search the WHOLE subtree by name first. Chromium (every Electron
+    // app, DSH included) keeps its controls far below the panes: the DSH window really
+    // holds 663 elements and 10 TreeItems, while a depth-limited uitree walk returns
+    // only Pane/Window nodes — so "target: 插件" used to answer "not found" while a
+    // FromPoint hit on the same pixels returned TreeItem「插件」.
+    let rows = wantText.length > 0 && wantPath.length === 0
+      ? await findControlsByName(handle, wantText, wantRole)
+      : []
     if (rows.length === 0) {
-      const sample = elements.slice(0, 6).map(element => `${element.type}「${element.name}」`).join(' ')
-      throw new Error(`target 「${spec.text ?? spec.path ?? spec.role}」在窗口 ${handle} 里找不到${sample.length > 0 ? `；它现有：${sample}` : ''}。`
-        + '可以先用 computer_look 看控件名，或改用坐标点。')
+      const tree = await host.request('uitree', { handle, depth: 12, limit: 800 }, 8_000)
+      const elements = Array.isArray(tree?.elements) ? tree.elements : []
+      rows = elements.filter((element) => {
+        if (element.offscreen === true || element.width <= 0 || element.height <= 0) return false
+        if (wantPath.length > 0 && element.path !== wantPath) return false
+        if (wantRole.length > 0 && element.type !== wantRole) return false
+        if (wantText.length > 0 && !String(element.name ?? '').toLowerCase().includes(wantText)) return false
+        return true
+      })
+      if (rows.length === 0) {
+        const sample = elements.slice(0, 6).map(element => `${element.type}「${element.name}」`).join(' ')
+        throw new Error(`target 「${spec.text ?? spec.path ?? spec.role}」在窗口 ${handle} 里找不到${sample.length > 0 ? `；它现有：${sample}` : ''}。`
+          + '可以先用 computer_look 看控件名，或改用坐标点。')
+      }
     }
     // A button and its own caption both match "保存" — the caption is inside the
     // button, so the button is the thing to click. Prefer interactive containers
@@ -3533,17 +3572,29 @@ export function apply(ctx, config) {
           // intent, and it is the only honest basis for judging a snap afterwards.
           // Taking `expected` from the snap result made the check self-confirming —
           // a click pulled onto a neighbouring button still counted as a hit.
-          const aimedHit = await probeHit(mapped.screenX, mapped.screenY)
-          const aimedRect = hitRect(aimedHit)
-          const aimedKind = String(aimedHit?.controlType ?? '')
+          let aimedHit = await probeHit(mapped.screenX, mapped.screenY)
+          let aimedRect = hitRect(aimedHit)
+          let aimedKind = String(aimedHit?.controlType ?? '')
           aimedName = hitLabel(aimedHit)
           // Chromium builds its accessibility tree lazily: right after DSH restarts the
           // whole window answers with one Group covering everything. Taking that as
           // "the control under the point" would silently disable the landing check.
           const captureForGuard = captures.get(exec.agent?.id ?? '')
           const shotArea = (captureForGuard?.screenWidth ?? 0) * (captureForGuard?.screenHeight ?? 0)
-          const coversWhole = aimedRect !== undefined && shotArea > 0
+          let coversWhole = aimedRect !== undefined && shotArea > 0
             && aimedRect.width * aimedRect.height >= shotArea * 0.9
+          if (coversWhole) {
+            // Chromium answers the very first FromPoint of a rebuild with the window
+            // root. Retry the same point once: the answer is usually there ~100 ms
+            // later, and a landing check that silently never runs is worse than 250 ms.
+            await new Promise(resolve => setTimeout(resolve, 250))
+            aimedHit = await probeHit(mapped.screenX, mapped.screenY)
+            aimedRect = hitRect(aimedHit)
+            aimedKind = String(aimedHit?.controlType ?? '')
+            aimedName = hitLabel(aimedHit)
+            coversWhole = aimedRect !== undefined && shotArea > 0
+              && aimedRect.width * aimedRect.height >= shotArea * 0.9
+          }
           if (coversWhole) treeLooksCold = true
           const aimedIsControl = aimedRect !== undefined && !coversWhole
             && !['Window', 'Pane', 'Document', 'Group', 'Custom'].includes(aimedKind)

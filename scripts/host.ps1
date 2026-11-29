@@ -1558,6 +1558,90 @@ function Get-UiTree([long]$handle, [int]$depth, [int]$limit) {
     return [ordered]@{ handle = $handle; count = $results.Count; visible = $visible.Count; elements = $results }
 }
 
+# find {handle, text, role?, exact?:false, limit?:20}
+#   -> {ok:true, handle, matches:[{type,name,rect,offscreen,enabled,depth}], truncated, scanned, tookMs}
+#   -> {ok:false, reason:'window-gone'}
+# Chromium 系窗口要套 6–8 层 Group/Pane 才到侧栏的 TreeItem，按 depth 递归的
+# uitree 走不到；FindAll(Descendants) 一次跨进程调用把整棵控件视图拿回来，再在
+# 这边按名字/类型过滤。只读，不动鼠标。给了 role 时把类型条件交给 UIA 去筛，少拿很多元素。
+function Invoke-Find($argsIn) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    Initialize-Uia
+    $handle = [long]$argsIn.handle
+    $text = [string]$argsIn.text
+    $role = [string]$argsIn.role
+    $exact = $argsIn.exact -eq $true
+    $limit = 20
+    if ($null -ne $argsIn.limit) { $limit = [Math]::Min([Math]::Max([int]$argsIn.limit, 1), 200) }
+    if ([string]::IsNullOrWhiteSpace($text) -and [string]::IsNullOrWhiteSpace($role)) { throw 'find needs text or role' }
+
+    $window = $null
+    try {
+        if ($null -ne [DshWin]::VisibleRectOf($handle)) { $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle) }
+    } catch { $window = $null }
+    if ($null -eq $window) { return [ordered]@{ ok = $false; reason = 'window-gone'; handle = $handle } }
+
+    $condition = [System.Windows.Automation.Condition]::TrueCondition
+    if (-not [string]::IsNullOrWhiteSpace($role)) {
+        $wanted = $null
+        foreach ($field in [System.Windows.Automation.ControlType].GetFields([System.Reflection.BindingFlags]'Public,Static')) {
+            if ($field.Name -ieq $role) { $wanted = $field.GetValue($null); break }
+        }
+        if ($null -eq $wanted) { throw "find: unknown role '$role' (use a UIA ControlType name such as TreeItem, Button, ListItem)" }
+        $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), $wanted
+    }
+    $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $found = New-Object System.Collections.ArrayList
+    $truncated = $false
+    $needle = $text.Trim()
+    foreach ($element in $all) {
+        $info = $null
+        try { $info = $element.Current } catch { continue }
+        $name = [string]$info.Name
+        if ($needle.Length -gt 0) {
+            if ($exact) { if ($name.Trim() -ne $needle) { continue } }
+            elseif ($name.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        }
+        if ($found.Count -ge $limit) { $truncated = $true; break }
+        $rx = 0; $ry = 0; $rw = 0; $rh = 0
+        try {
+            $box = $info.BoundingRectangle
+            $rx = ConvertTo-UiInt $box.X; $ry = ConvertTo-UiInt $box.Y
+            $rw = ConvertTo-UiInt $box.Width; $rh = ConvertTo-UiInt $box.Height
+        } catch { }
+        # 深度只为诊断「uitree 为什么走不到」：往上数到窗口为止，封顶 32。
+        $depth = 0
+        try {
+            $node = $element
+            while ($depth -lt 32) {
+                $node = $walker.GetParent($node)
+                $depth = $depth + 1
+                if ($null -eq $node -or [System.Windows.Automation.Automation]::Compare($node, $window)) { break }
+            }
+        } catch { }
+        # 先建好再 Add：写在方法参数里时，-replace 的逗号会被当成参数分隔符。
+        $entry = [ordered]@{
+            type      = ([string]$info.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
+            name      = $name
+            rect      = [ordered]@{ x = $rx; y = $ry; width = $rw; height = $rh }
+            offscreen = [bool]$info.IsOffscreen
+            enabled   = [bool]$info.IsEnabled
+            depth     = $depth
+        }
+        $null = $found.Add($entry)
+    }
+    return [ordered]@{
+        ok        = $true
+        handle    = $handle
+        matches   = $found
+        truncated = $truncated
+        scanned   = $all.Count
+        tookMs    = [int]$watch.ElapsedMilliseconds
+    }
+}
+
 # ── 命中探测：某个屏幕点上真正压着的是什么 ─────────────────────────────────
 # 点击工具过去只说「打到了哪个像素」，模型没法判断自己点中的是拖拽热区、浮层
 # 还是别的窗口，于是一遍遍试。UI Automation 的 ElementFromPoint 能直接回答这个
@@ -2216,6 +2300,7 @@ function Invoke-Request($request) {
         'uiact' { return Invoke-UiAct $argsIn }
         'hit' { return Invoke-Hit $argsIn }
         'patchdiff' { return Invoke-PatchDiff $argsIn }
+        'find' { return Invoke-Find $argsIn }
         'signature' { return Invoke-Signature $argsIn }
         'zoomshot' { return Invoke-ZoomShot $argsIn }
         'ocr' { return Invoke-OcrShot $argsIn }
