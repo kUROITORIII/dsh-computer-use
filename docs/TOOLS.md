@@ -93,7 +93,7 @@ computer_click { anchor: "dsh-pet", dx: 910 }                  # 没有 UIA（ca
 - **`target` 走宿主的 `find`**（`FindAll(Descendants)` 整棵子树按名字搜），不是按 `depth` 走 `uitree`——DSH 侧栏那一行在第 13 层，`uitree` 走到 12 层就停，永远找不到。
 - **`exact: true`** 只认整串相等的名字。注意 `readTargetSpec` 是白名单：只往 args schema 里加参数会被静默丢掉，必须同时加进那个函数。
 - **同名唯一优先**：候选多于 1 个时，名字整串等于 `text` 的若恰好 1 个就直接选它；恰好 0 个或 2 个仍拒绝。`role` 在 `find` 与 `uitree` 两条路径上都按不分大小写比较。
-- **`within` 把候选范围限死**：给 `{x,y,width,height}`（物理屏幕像素），或给控件描述 `{text,role}`（用它的矩形当范围）。OCR 行按**中心点**判定在不在范围内；`within` 只改候选池，不改落点规则（仍点文字中心 + `dx/dy`）。实测 0.30.29：`anchor:"DSH-Context"` 在窗口标题和侧栏各有一处 → 不带 `within` 报「命中 2 个」拒绝；带 `within:{x:294,y:46,width:300,height:1261}` 落 (395,660)，带 `within:{text:"会话",role:"Tree"}` 落 (404,660)，都在侧栏同一行内（差 9 px 是裁图当范围时的位移，正常）。
+- **`within` 把候选范围限死**：给 `{x,y,width,height}`（物理屏幕像素），或给控件描述 `{text,role}`（用它的矩形当范围）。OCR 行按**中心点**判定在不在范围内；`within` 只改候选池，不改落点规则（仍点文字中心 + `dx/dy`）。实测 0.30.29：`anchor:"DSH-Context"` 在窗口标题和侧栏各有一处 → 不带 `within` 报「命中 2 个」拒绝；带 `within:{x:294,y:46,width:300,height:1261}` 落 (395,660)，带 `within:{text:"会话",role:"Tree"}` 落 (404,660)，都在侧栏同一行内（差 9 px 是裁图当范围时的位移，正常）。这条证明的是**候选收敛**（多行 → 一行），**不是**「正文劫持被修好」——那两次观测已撤回（PIT-16）。实测于 **0.30.29 本机**，未进 ClickLab 自动回归。
 
 没有文字可认的重复图标（工具栏）：先用 `computer_look` 拿 UIA 路径，用 `computer_ui` 按控件名操作；两条路都走不通时，明确告诉用户"这两个目标无法区分"，而不是猜一个。
 
