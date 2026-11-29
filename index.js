@@ -65,33 +65,28 @@ const WINDOW_LIST_LIMIT = 60
  */
 const GUIDANCE = `# Desktop control
 
-The computer_* tools operate this Windows computer's real desktop — the same screen, pointer, and keyboard the user is using.
+The computer_* tools drive this Windows machine's real screen, pointer and keyboard. Use them for anything that lives on screen or inside an application — reading a dialog, operating a program, moving files the user can see, checking that something visual happened. Skip them for writing, reasoning, code and file edits that need no look: every picture costs the user time and tokens.
 
-Reach for these tools whenever the request is about something that exists on the user's screen or inside their applications: reading a page or a dialog, checking what an app currently shows, opening or operating a program, clicking through a UI, moving files the user can see, or verifying that something visual actually happened. Never guess what is on screen, and never turn a desktop task into a list of steps for the user to perform themselves.
+Details (parameters, costs, return shapes, pitfalls): docs/TOOLS.md in the folder that holds this plugin's index.js (dev machine: D:\DSH工作区\短期\computer-use\docs\TOOLS.md).
 
-Stay without them for pure writing, reasoning, code, or file edits that need no visual check — a screenshot costs the user time and tokens.
+Pick by task:
+- What does this window offer? computer_look — its UIA control list falls back to OCR, then to a picture. A screenshot is the last resort: canvas, games, apps with no elements.
+- Text with positions but no control tree: computer_ocr; its @x,y are physical pixels, so click with space: "screen".
+- A label too small to read, or a tight click on a coarse picture: computer_zoom, never a second screenshot.
+- A small or repeated control: name it — target {text, role} clicks the control rectangle, anchor clicks that row's text (+ dx/dy). A coordinate is an estimate read off a downscaled picture.
+- Steps already planned: computer_sequence, one call, one picture at the end.
+- The same window many times: computer_windows, then computer_focus_window, then capture that window.
+- Text into a field: computer_type with window and path — no focus stolen.
+- Waiting for something: computer_wait (element / stable / pixel), never a screenshot loop.
 
-**Look cheaply first.** A screenshot is the most expensive observation available: it costs roughly two thousand tokens and is re-sent with every later turn. computer_look reads the UI Automation control list and only falls back when the app exposes too few usable controls — first to computer_ocr, which reads the text for a fraction of the tokens, then to a picture. Act on named controls through computer_ui by path — a path addresses the control itself, so scrolling, resizing, or moving the window cannot make it miss. Keep computer_screenshot for canvas areas, games, and apps that expose no elements.
-
-**Zoom instead of squinting.** When the full picture is too coarse to read a label or to place a click precisely, computer_zoom crops one region and returns it at native resolution. It is cheaper than a second screenshot and sharper than the first, and the zoomed image becomes the coordinate space for the next click.
-
-**Batch instead of chatting.** computer_sequence runs up to 24 already-planned steps in one call and takes a single picture at the end. Five clicks behind one dialog is one round trip, not five. Plan the steps from one look and batch them; look again only when the next step depends on what you would see.
-
-- Take computer_look (or computer_screenshot when you specifically need the pixels) before the first interaction; a batch already ends with a fresh picture of the result.
-- Coordinates passed to computer_click, computer_drag, and computer_scroll are pixels in the most recently returned image, not physical screen pixels. Each image result states both sizes and how they map. A picture older than the coordinate time limit is refused instead of guessed from — take a fresh screenshot, or pass allow_stale for a target that provably did not move.
-- The exception is space: "screen": use it for numbers that are already physical pixels, such as the @x,y of an OCR line or a UIA rectangle. Those must not be pushed through a picture they were not read from.
-- When the screen shows many identical controls — a column of switches, a grid of icons, repeated list rows — never pick one by a coordinate read off a small crop: every row looks the same, and one pixel is the difference between two plugins. Instead name the target (target: {text: "dsh-pet"}) or anchor the click to unique text on that row (anchor plus dx/dy). If neither can tell two candidates apart, say so and stop instead of clicking a guess.
-- Click the control, not the pixel: a coordinate is an estimate read off a downscaled picture, so a 16 px checkbox is only 10 px wide in the image. target resolves the control rectangle and clicks its exact centre; a plain coordinate is snapped to a nearby control centre when that is unambiguous, and the result reports the real cursor position and what it landed on. Read that line before assuming the click worked.
-- In a batch, space belongs to each step, and it is easy to add it to the click and forget the drag or the scroll next to it: a step written without it reads image pixels, and its own result line says so — "image (x, y) = screen (a, b)". When a drag or scroll lands somewhere unexpected, read that line first: it is how a missing space shows itself. A coordinate outside the picture is refused with an error instead of being pulled to the edge, so a wrong space now stops the batch rather than acting in the wrong place.
-- A capture whose pixels match the previous one comes back as a one-line "no change" answer with no new image: the coordinates you already hold remain valid, so acting on them is correct.
-- A control list names its snapshot, e.g. 快照 s3. Pass that id back as the snapshot argument on the action: if the interface changed in between, the action is refused with STALE_REF instead of landing on whatever took the control's place.
-- The user can pause you at any moment with Ctrl+Alt+Q. While paused, every click, keystroke, scroll and UIA action is refused with PAUSED. When that happens, stop and tell the user what is left to do — do not retry, and do not look for another tool that gets around it.
-- To put text into a control, give computer_type its window and path: it writes through UI Automation, so the field is filled without taking the focus and the user can keep working in another window. Only submit (Enter) and fields without a Value pattern fall back to pasting into the focused window.
-- To work inside one window, list handles with computer_windows, bring it forward with computer_focus_window, and prefer capturing that window so its coordinates survive other windows moving.
-- Check your own work in the same turn. A tool's result says what was sent, not what the application did, so confirm the outcome before moving on — and confirm it cheaply: a zoom of the exact region costs a fraction of a screenshot, and a control list or an OCR line already carries the position. When you fix one instance of a problem, look for the same pattern everywhere before reporting: the sibling controls, the other rows, every object with the same defect. Say what you checked, what you fixed, and what you deliberately left alone.
-- Prefer keyboard shortcuts (computer_key) with computer_type over clicking through menus; typing pastes the clipboard, so Unicode text works.
-- Do not start destructive or irreversible steps — deleting files, sending messages, purchases, closing unsaved work — unless the user asked for exactly that; ask when a step is ambiguous.
-- Screenshots can omit hardware-accelerated or elevated windows; if a click appears to miss, look again before retrying.`
+Rules that change the outcome:
+- Coordinates are pixels of the last returned image. space "screen" is only for numbers already in physical pixels (an OCR @x,y, a UIA rectangle). A coordinate outside the picture is refused, not clamped.
+- An image older than the TTL is refused; pass allow_stale only when the target provably has not moved — it still compares pixels and refuses when they changed.
+- A capture whose pixels match the previous one returns text only; the coordinates you already hold stay valid.
+- Never pick one of many identical rows by coordinate. If target and anchor cannot tell two candidates apart, say so and stop instead of clicking a guess.
+- Read the result line (real cursor position, what is under it) before believing a click worked, and confirm your own work in the same turn with a cheap look or zoom.
+- The user may pause with Ctrl+Alt+Q: every input is refused with PAUSED. Stop, say what is left; do not retry.
+- Nothing destructive — delete, send, purchase, close unsaved work — unless the user asked for exactly that.`
 
 /** Every config key this plugin reads; anything else is a typo worth reporting. */
 const KNOWN_SETTINGS = new Set([
@@ -1102,9 +1097,7 @@ export function apply(ctx, config) {
    */
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}paused`,
-    description: 'Read or set the pause switch the user controls with a hotkey or /pause. While paused every click, '
-      + 'keystroke, scroll and UIA action is refused, so use "status" freely but pass "resume" only after the user '
-      + 'explicitly asks to continue — never to get yourself unstuck.',
+    description: 'Read or set the pause switch (Ctrl+Alt+Q). While paused every input is refused: use "status" freely, "resume" only when the user asks to continue — never to get yourself unstuck.',
     parameters: objectSchema({
       action: {
         type: 'string',
@@ -2236,9 +2229,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}progress`,
-    description: 'Report where a long multi-step task stands: the floating card shows "[3/8] 正在…" with a thin progress bar, '
-      + 'and the line is appended to a journal file so a later run can resume where this one stopped. '
-      + 'Call it when starting each step of any longer job; read the journal with computer_files (action read) to recover.',
+    description: 'Report a long task to the floating card and the journal ([3/8] 正在…); call it as each step starts, so a later run can resume.',
     parameters: objectSchema({
       step: { type: 'integer', description: 'Current step number, starting at 1.' },
       total: { type: 'integer', description: 'Total steps, when known; omit or 0 otherwise.' },
@@ -2272,9 +2263,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}clipboard`,
-    description: 'Read or write the system clipboard. Reading is how you extract text from an application exactly and cheaply: '
-      + 'send ctrl+a then ctrl+c with computer_key, then read the clipboard here instead of OCR-ing a screenshot. '
-      + 'Writing lets you stage text before pasting it somewhere with ctrl+v.',
+    description: 'Read or write the system clipboard — the exact way to lift text out of an app (ctrl+a, ctrl+c, then read here).',
     parameters: objectSchema({
       action: {
         type: 'string',
@@ -2306,8 +2295,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}monitors`,
-    description: 'List the connected displays with their index, primary flag, and screen bounds. '
-      + 'Pass the index to computer_screenshot to capture a specific display; coordinates then start at that display\'s top-left.',
+    description: 'List displays: index, primary flag, screen bounds. Pass the index to computer_screenshot.',
     parameters: objectSchema({}),
     output: {
       schema: SUMMARY_VALUE_SCHEMA,
@@ -2325,11 +2313,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}wait`,
-    description: 'Wait for the screen to settle instead of taking screenshots in a loop. '
-      + 'mode "element" waits until a UI Automation control with `name` appears (or disappears when state is "disappear"); '
-      + 'mode "stable" waits until the window picture stops changing (page loaded, import finished); '
-      + 'mode "pixel" waits until a region changes (change) or stops changing (same). '
-      + 'Returns as soon as the condition holds, or reports a timeout with the last difference.',
+    description: 'Wait for the UI instead of screenshot loops: mode "element" (a control appears or disappears), "stable" (the picture settles), "pixel" (a region changes or settles).',
     parameters: objectSchema({
       mode: {
         type: 'string',
@@ -2466,10 +2450,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}files`,
-    description: 'Work with files and downloads directly instead of clicking through a UI — faster and exact. '
-      + 'Actions: "list" (path), "read" (first few KB of a text file), "copy" (path, to, overwrite), "move" (path, to), '
-      + '"mkdir" (path), "delete" (path, recursive) and "download" (url, to). '
-      + 'Deleting, moving and overwriting always require the user to confirm in the floating card.',
+    description: 'Files and downloads without clicking through a UI: list, read, copy, move, mkdir, delete, download. Delete, move and overwrite ask the user first.',
     parameters: objectSchema({
       action: {
         type: 'string',
@@ -2566,10 +2547,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}ui`,
-    description: 'Act on a UI Automation control by path instead of guessing pixels: "list" returns the control tree, '
-      + 'then invoke (buttons), select (menu items, rows), toggle (checkboxes), expand (combo boxes, tree nodes), '
-      + 'value (text inputs), focus, or click (pointer-only elements). A path addresses the control itself, so it survives '
-      + 'scrolling and moving windows. Use computer_look to read the tree cheaply first; keep computer_click for canvas areas and games.',
+    description: 'Act on a control by path: list (the tree), invoke, select, toggle, expand, focus, value, click. Get the paths from computer_look first; keep this for real controls, not canvas pixels.',
     parameters: objectSchema({
       window: {
         type: 'integer',
@@ -2653,9 +2631,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}screenshot`,
-    description: 'Capture the desktop — or one window with `window` — and return the image, its size, the pointer, and the active window. '
-      + 'An unchanged screen comes back as one line of text with no image, which still leaves your coordinates valid. '
-      + 'Prefer computer_look when you only need to find controls.',
+    description: 'Capture the desktop or one window: image, size, pointer, active window. Identical pixels come back as text only. Prefer computer_look or computer_zoom.',
     parameters: objectSchema({
       monitor: {
         type: 'integer',
@@ -3367,10 +3343,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}zoom`,
-    description: 'Look closely at one part of the screen or of a window: the region is cropped and returned at native '
-      + 'resolution, so small text, an icon, a toolbar, or a status bar becomes readable and a tight click becomes possible. '
-      + 'Use it instead of another full screenshot when the full picture is too coarse. x,y,width,height are read in the last '
-      + 'screenshot image, exactly like computer_click, and the zoomed image becomes the new coordinate space.',
+    description: 'Crop one region at native resolution — cheaper and sharper than a second screenshot; the zoomed image becomes the coordinate space for the next click.',
     parameters: objectSchema({
       x: { type: 'integer', description: 'Left edge of the region, in the last screenshot image.' },
       y: { type: 'integer', description: 'Top edge of the region, in the last screenshot image.' },
@@ -3429,12 +3402,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}ocr`,
-    description: 'Read the text on screen with the operating system OCR engine and get each line back with its position — '
-      + 'far cheaper than a screenshot when an application has no usable control tree (a canvas, a game, a GPU-rendered '
-      + 'editor). Lines are reported in physical screen pixels, so pass them to computer_click with space:"screen". '
-      + 'When small toolbar text comes back wrong, pass scale 2 or 3: the region is enlarged before recognition and the '
-      + 'boxes are divided back, so the coordinates are still physical screen pixels. '
-      + 'Use computer_look first: a control tree is always better than OCR when one exists.',
+    description: 'OS text recognition, one line per row with its position, in physical screen pixels (click with space: "screen"). For windows with no usable control tree; scale 2–3 helps small toolbar text.',
     parameters: objectSchema({
       window: {
         type: 'integer',
@@ -3491,8 +3459,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}windows`,
-    description: 'List the visible top-level windows on this computer with their handle, title, process, and screen bounds. '
-      + 'Use a handle with computer_focus_window before interacting with a window.',
+    description: 'List visible top-level windows: handle, title, process, bounds.',
     parameters: objectSchema({}),
     output: {
       schema: SUMMARY_VALUE_SCHEMA,
@@ -3514,7 +3481,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}focus_window`,
-    description: 'Bring one window to the foreground so it receives pointer and keyboard input. Pass a handle from computer_windows.',
+    description: 'Bring a window to the foreground by handle so it receives input.',
     parameters: objectSchema({
       handle: { type: 'integer', description: 'Window handle reported by computer_windows.' },
     }, ['handle']),
@@ -3534,12 +3501,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}click`,
-    description: 'Click at a coordinate in the last screenshot, on a row identified by its text (anchor), or on a control '
-      + 'identified by its name (target). Prefer target/anchor for anything small or repeated: a coordinate is an estimate '
-      + 'read off a downscaled picture, while target resolves the control rectangle and clicks its exact centre. '
-      + 'A coordinate is snapped to the nearest control centre when that is unambiguous. After the click the result '
-      + 'reports the real cursor position, what is under it, and whether the target was actually hit. '
-      + 'button "move" only moves the pointer without pressing.',
+    description: 'Click a coordinate, an anchor text, or a target control. For anything small or repeated use target or anchor, never a coordinate; a plain coordinate is snapped to a nearby control centre, and button "move" only moves the pointer. The result reports the real landing point and what is under it.',
     parameters: objectSchema({
       x: { type: 'integer', description: 'Horizontal position in the last screenshot image. Omit when using anchor or target.' },
       y: { type: 'integer', description: 'Vertical position in the last screenshot image. Omit when using anchor or target.' },
@@ -3887,7 +3849,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}drag`,
-    description: 'Press the pointer at one point in the last screenshot, move to another point, and release — for selecting text, resizing, or dragging items.',
+    description: 'Press at one point, move, release — select text, resize, drag items.',
     parameters: objectSchema({
       from_x: { type: 'integer', description: 'Start position, horizontal, in the last screenshot image.' },
       from_y: { type: 'integer', description: 'Start position, vertical, in the last screenshot image.' },
@@ -3936,7 +3898,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}scroll`,
-    description: 'Scroll the window under the pointer, or at an optional point in the last screenshot.',
+    description: 'Scroll the window under the pointer, or at a point. Coordinates are image pixels unless a step says space "screen".',
     parameters: objectSchema({
       direction: {
         type: 'string',
@@ -3979,10 +3941,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}type`,
-    description: 'Type text into a control. Give `window` and `path` to write straight into that control through UI Automation: '
-      + 'the window does not need the focus and the pointer never moves, so the user keeps working. That path either works or '
-      + 'fails loudly — it never quietly pastes into another window. Without `window`+`path`, or with `submit` (Enter needs the '
-      + 'focus), the text is pasted into the focused window instead. Chinese and other Unicode text works either way.',
+    description: 'Type text into a control. With window and path it writes through UIA without taking the focus; without them, or with submit, it pastes into the focused window.',
     parameters: objectSchema({
       text: { type: 'string', description: 'Text to insert.' },
       submit: { type: 'boolean', description: 'Press Enter after typing (default false). Always needs the focus, so it forces the pasting path.' },
@@ -4057,8 +4016,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register(actionTool({
     name: `${TOOL_PREFIX}key`,
-    description: 'Press a key or a chord such as "ctrl+s", "alt+tab", "enter", "esc", or "f5". '
-      + 'Named keys and single characters are both accepted; modifiers go first in the chord.',
+    description: 'Press a key or a chord: "ctrl+s", "alt+tab", "enter", "f5". Prefer a shortcut over clicking through menus.',
     parameters: objectSchema({
       spec: { type: 'string', description: 'Key or chord, for example "ctrl+shift+s" or "enter".' },
       repeat: { type: 'integer', description: 'How many times to press it, 1 to 20 (default 1).' },
@@ -4128,12 +4086,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}sequence`,
-    description: 'Run up to 24 already-planned desktop steps in one call and take a single screenshot at the end. '
-      + 'Steps: {action:"click",x,y[,button,clicks]}, {action:"drag",from_x,from_y,to_x,to_y}, '
-      + '{action:"scroll",direction[,amount,x,y]}, {action:"type",text[,submit]}, {action:"key",spec[,repeat]}, '
-      + '{action:"focus",handle}, {action:"wait",ms}. Coordinates use the image from your last capture, unless a step '
-      + 'says space:"screen" — that is how a batch clicks OCR lines. '
-      + 'Execution stops at the first failure and says which step failed. Prefer this over one call per click.',
+    description: 'Run up to 24 planned steps in one call and take one screenshot at the end; stops at the first failure and names the step. Prefer this over one call per click.',
     parameters: objectSchema({
       steps: {
         type: 'array',
@@ -4282,10 +4235,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}look`,
-    description: 'Cheapest way to see what a window offers: return its UI Automation controls as a text list — path, type, name, '
-      + 'the actions each accepts, and its coordinates — and only fall back when the app exposes fewer than a few usable controls: '
-      + 'first to OS text recognition (cheap, and it keeps the line positions), then to a screenshot. '
-      + 'Prefer this over computer_screenshot; then act with computer_ui using the listed paths.',
+    description: 'Cheapest way to see a window: its UI Automation controls as a text list with paths, falling back to OCR then a picture. Try this before computer_screenshot.',
     parameters: objectSchema({
       window: {
         type: 'integer',
