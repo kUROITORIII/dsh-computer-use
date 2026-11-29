@@ -1533,8 +1533,10 @@ export function apply(ctx, config) {
    */
   async function toScreen(exec, x, y, space, options = {}) {
     // 边界来自真实显示器集合，不是常量：副屏可能在主屏左边（负坐标）。
+    // host 没答上来时退回 1920×1080，这个兜底值只用于「显示」，不拿来拒绝坐标。
     const bounds = await screenBounds()
-    const outsideBounds = (px, py) => options.clamp !== true
+    const known = screenBoundsTrustworthy()
+    const outsideBounds = (px, py) => options.clamp !== true && known
       && (px < bounds.left || py < bounds.top
         || px > bounds.left + bounds.width - 1 || py > bounds.top + bounds.height - 1)
     const refuseOutside = (px, py) => {
@@ -1869,6 +1871,7 @@ export function apply(ctx, config) {
     const now = Date.now()
     if (screenBoundsCache !== undefined && now - screenBoundsCache.at < 10_000) return screenBoundsCache.rect
     let rect = { left: 0, top: 0, width: 1920, height: 1080 }
+    let known = false
     try {
       const listing = await host.request('monitors', {}, 3_000)
       const monitors = Array.isArray(listing?.monitors) ? listing.monitors : []
@@ -1880,10 +1883,17 @@ export function apply(ctx, config) {
         const right = Math.max(...usable.map((monitor) => monitor.x + monitor.width))
         const bottom = Math.max(...usable.map((monitor) => monitor.y + monitor.height))
         rect = { left, top, width: right - left, height: bottom - top }
+        known = true
       }
     } catch { /* keep the fallback */ }
-    screenBoundsCache = { at: now, rect }
+    // `known` 记的是「这份矩形是问出来的」还是「兜底的 1920×1080」：兜底值不能拿来
+    // 拒绝坐标，否则 2560 宽的屏上右半边会被当成界外。
+    screenBoundsCache = { at: now, rect, known }
     return rect
+  }
+  /** Whether the cached screen rectangle came from the host (not the 1920×1080 fallback). */
+  function screenBoundsTrustworthy() {
+    return screenBoundsCache?.known === true
   }
 
   const PREVIEW_WIDTH = 340
