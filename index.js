@@ -2753,7 +2753,11 @@ export function apply(ctx, config) {
     // The nearest ancestor is usually an unnamed Group; the first NAMED one is what
     // tells the model where it clicked ("in Tree「会话」").
     const named = ancestors.find(entry => typeof entry?.name === 'string' && entry.name.trim().length > 0)
-    const window = typeof hit?.window === 'string' && hit.window.trim().length > 0 ? ` in 「${hit.window.trim()}」` : ''
+    // When the named ancestor already is the document/window itself, repeating the
+    // title ("in Document「X」 in 「X」") only costs tokens.
+    const title = typeof hit?.window === 'string' ? hit.window.trim() : ''
+    const redundant = named !== undefined && title.length > 0 && named.name.trim() === title
+    const window = title.length > 0 && !redundant ? ` in 「${title}」` : ''
     const where = named === undefined
       ? window
       : ` in ${typeof named.type === 'string' && named.type.length > 0 ? named.type : '元素'}「${named.name.trim()}」${window}`
