@@ -2111,6 +2111,12 @@ export function apply(ctx, config) {
     // 同一目标再次截图时，让 host 只回变了的那一块（1:1，带原点）。
     // 关掉它就是老行为：整帧重发。
     const changeRect = settings.changeRect === true
+    // 裁剪的底图必须是「这个会话手里那张」。host 的像素缓存是全机唯一的，另一个会话
+    // 截过之后，拿它的缓存裁一块交给我，等于给我一张我从没见过的碎片。
+    const previousCapture = captures.get(exec.agent?.id ?? '')
+    const cropBase = changeRect && typeof previousCapture?.captureId === 'string'
+      ? { cropBase: previousCapture.captureId }
+      : {}
     try {
       if (region !== undefined) {
         captured = await host.request('zoomshot', {
@@ -2124,9 +2130,9 @@ export function apply(ctx, config) {
           ...masks.length === 0 ? {} : { masks },
         })
       } else if (windowHandle === undefined) {
-        captured = await host.request('screenshot', { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks }, ...changeRect ? { cropChanged: true } : {} })
+        captured = await host.request('screenshot', { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks }, ...changeRect ? { cropChanged: true, ...cropBase } : {} })
       } else {
-        captured = await host.request('windowshot', { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true } : {} })
+        captured = await host.request('windowshot', { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true, ...cropBase } : {} })
       }
       bytes = await readFile(file)
     } finally {
