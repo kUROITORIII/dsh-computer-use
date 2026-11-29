@@ -3660,10 +3660,9 @@ export function apply(ctx, config) {
           const aimedIsControl = aimedRect !== undefined && !coversWhole
             && !['Window', 'Pane', 'Document', 'Group', 'Custom'].includes(aimedKind)
           let snap = await snapPoint(mapped.screenX, mapped.screenY)
-          // Never pull a click from one real control onto a DIFFERENT one. On a dense
-          // toolbar (controls ~30 px apart) the 24 px snap radius lands on the
-          // neighbour, and by the time the note says so the click has already fired.
-          // Aiming at empty space next to a control still snaps — that is the intent.
+          // Defensive only: `snapPoint` already declines to move a point that sits on a
+          // real element (it would walk the click off what the caller aimed at). This
+          // keeps that guarantee here too, in case the snap rules change again.
           if (snap !== undefined && aimedIsControl) {
             const sameRect = aimedRect.x === snap.rect.x && aimedRect.y === snap.rect.y
               && aimedRect.width === snap.rect.width && aimedRect.height === snap.rect.height
