@@ -2076,6 +2076,16 @@ export function apply(ctx, config) {
       shotAt: Date.now(),
       // Where the region sits inside its window, so following the window keeps a
       // zoomed picture's mapping valid instead of replacing it with a full rect.
+      ...typeof captured.captureId === 'string' && captured.captureId.length > 0
+        ? {
+            // Host-side pixel cache: the only honest way to tell later whether the
+            // pixels around a click still look like this picture. `capturedRect` is
+            // where they were when the shot was taken; `screenX/Y` get re-anchored
+            // when the window moves.
+            captureId: captured.captureId,
+            capturedRect: { x: screenX, y: screenY, width: screenWidth, height: screenHeight },
+          }
+        : {},
       ...isRegion && Number.isInteger(captured.sourceX)
         ? { regionOffsetX: screenX - captured.sourceX, regionOffsetY: screenY - captured.sourceY }
         : {},
@@ -2084,7 +2094,10 @@ export function apply(ctx, config) {
         : {},
     }
     const ratio = captured.imageWidth / screenWidth
-    const scale = ratio === 1 ? 'unscaled' : `downscaled to ${Math.round(ratio * 100)}%`
+    // Print the factor the mapping actually uses. "downscaled to 62%" is rounded, and
+    // 1.5% of a 900 px picture is 13 px — enough to land on the neighbouring row.
+    const factor = ratio === 1 ? '' : `, image→screen ×${(1 / ratio).toFixed(4)}`
+    const scale = ratio === 1 ? 'unscaled' : `downscaled to ${Math.round(ratio * 100)}%${factor}`
     const mapping = `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
       + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
       + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
@@ -2099,6 +2112,13 @@ export function apply(ctx, config) {
         && kept.imageWidth === record.imageWidth && kept.imageHeight === record.imageHeight) {
         kept.shotAt = Date.now()
         kept.at = Date.now()
+        // The host just cached a fresh bitmap whose pixels are identical to the one
+        // this record describes; the old captureId is dead, so take the new one or
+        // every later stale check would report "cache gone".
+        if (typeof record.captureId === 'string') {
+          kept.captureId = record.captureId
+          kept.capturedRect = record.capturedRect
+        }
       }
       return {
         record: kept ?? record,
@@ -2680,11 +2700,22 @@ export function apply(ctx, config) {
   const TEXT_HIT_TYPES = new Set(['Text', 'Document', 'Pane', 'Group', 'Custom'])
 
   /** 问一个屏幕点命中什么；取不到返回 undefined。 */
-  async function probeHit(screenX, screenY) {
+  async function probeHit(screenX, screenY, withAncestors = false) {
+    const body = withAncestors ? { x: screenX, y: screenY, ancestors: true } : { x: screenX, y: screenY }
     try {
-      return await host.request('hit', { x: screenX, y: screenY }, HIT_TIMEOUT_MS)
+      return await host.request('hit', body, HIT_TIMEOUT_MS)
     } catch {
-      return undefined
+      // A freshly started helper talking to a Chromium window can throw on the very
+      // first FromPoint (the accessibility tree is built lazily). That is a one-time
+      // event, so retry once — but only for the result-line probe: the snap probe runs
+      // on every coordinate click and must not pay 300 ms for empty desktop.
+      if (!withAncestors) return undefined
+      await new Promise(resolve => setTimeout(resolve, 300))
+      try {
+        return await host.request('hit', body, HIT_TIMEOUT_MS + 1_000)
+      } catch {
+        return undefined
+      }
     }
   }
 
@@ -2709,8 +2740,15 @@ export function apply(ctx, config) {
     const type = typeof hit?.controlType === 'string' ? hit.controlType : ''
     if (type.length === 0) return `${label}：取不到`
     const name = typeof hit?.name === 'string' ? hit.name.trim() : ''
+    const ancestors = Array.isArray(hit?.ancestors) ? hit.ancestors : []
+    // The nearest ancestor is usually an unnamed Group; the first NAMED one is what
+    // tells the model where it clicked ("in Tree「会话」").
+    const named = ancestors.find(entry => typeof entry?.name === 'string' && entry.name.trim().length > 0)
     const window = typeof hit?.window === 'string' && hit.window.trim().length > 0 ? ` in 「${hit.window.trim()}」` : ''
-    return `${label}：${type}「${name.length > 0 ? name : '<无标题>'}」${window}`
+    const where = named === undefined
+      ? window
+      : ` in ${typeof named.type === 'string' && named.type.length > 0 ? named.type : '元素'}「${named.name.trim()}」${window}`
+    return `${label}：${type}「${name.length > 0 ? name : '<无标题>'}」${where}`
   }
 
   /** Render OCR lines as the text block both computer_ocr and computer_look print. */
@@ -2904,6 +2942,15 @@ export function apply(ctx, config) {
   /** A snap candidate must look like a control, not like a whole panel or list. */
   const SNAP_MAX_WIDTH = 360
   const SNAP_MAX_HEIGHT = 96
+  /**
+   * Names that mean "this may be irreversible". A click on one is refused unless the
+   * caller says confirm:"yes". The list is short on purpose: a wide list makes every
+   * click nag, and a nagging guard gets disabled by the first user who meets it.
+   */
+  const DANGER_WORDS = [
+    '删除', '清空', '覆盖', '发送', '提交', '支付', '结账', '卸载',
+    'delete', 'remove', 'clear', 'overwrite', 'send', 'submit', 'pay', 'uninstall',
+  ]
   /** One JSON line per click, so accuracy can be counted instead of argued about. */
   const CLICK_LOG_PATH = path.join(tmpdir(), 'dsh-click-log.jsonl')
 
@@ -3030,7 +3077,10 @@ export function apply(ctx, config) {
       && directRect.width <= SNAP_MAX_WIDTH && directRect.height <= SNAP_MAX_HEIGHT
       && pointInRect(x, y, directRect)) {
       const centre = rectCentre(directRect)
-      if (centre.x !== x || centre.y !== y) {
+      // Only correct "clicked a few pixels off the edge". The displacement has to stay
+      // within snapRadius: without this bound a 196 px wide list row pulled the click
+      // 98 px away (measured by DSH-Annotate), while the setting is called "吸附半径 24".
+      if ((centre.x !== x || centre.y !== y) && Math.hypot(centre.x - x, centre.y - y) <= radius) {
         return { x: centre.x, y: centre.y, rect: directRect, label: hitLabel(direct) }
       }
     }
@@ -3058,6 +3108,10 @@ export function apply(ctx, config) {
     if (!pointInRect(x, y, chosen.rect, radius)) return undefined
     const centre = rectCentre(chosen.rect)
     if (centre.x === x && centre.y === y) return undefined
+    // The ring probe only asks "is there a clickable control nearby"; it allows the
+    // point to sit up to `radius` outside that control, so a wide row's centre can be
+    // 200 px away. The displacement itself must stay within the advertised radius.
+    if (Math.hypot(centre.x - x, centre.y - y) > radius) return undefined
     return { x: centre.x, y: centre.y, rect: chosen.rect, label: hitLabel(chosen.hit) }
   }
 
@@ -3073,11 +3127,21 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Whether two signatures differ anywhere that matters (per channel, 12 levels). */
-  function signatureChanged(before, after) {
+  /**
+   * How much of a small region changed, as a fraction of its samples.
+   *
+   * A boolean was not enough. One hovered row or a blinking caret made it "changed",
+   * so "nothing on screen changed" almost never fired on a live page; and the same
+   * boolean cannot decide when coordinates must be re-taken (a 2% repaint is no reason
+   * to bin the picture, a panel switch is).
+   */
+  function signatureChangeRatio(before, after) {
     if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) return undefined
+    if (before.length < 3) return undefined
     let changed = 0
+    let total = 0
     for (let index = 0; index + 2 < before.length; index += 3) {
+      total += 1
       const delta = Math.max(
         Math.abs(before[index] - after[index]),
         Math.abs(before[index + 1] - after[index + 1]),
@@ -3085,7 +3149,59 @@ export function apply(ctx, config) {
       )
       if (delta > 12) changed += 1
     }
-    return changed > 0
+    return total === 0 ? undefined : changed / total
+  }
+
+  /**
+   * Refuse a stale click when the pixels around the point are no longer what the
+   * picture shows.
+   *
+   * `allow_stale` used to mean "the caller promises nothing moved", and that promise
+   * is what wrote the wrong value into a spreadsheet cell. A coarse fingerprint of the
+   * whole frame cannot check it: the change was a 1-2 px selection outline, and nine
+   * sampled pixels walk straight past that. So the host keeps the full-resolution
+   * bitmap of the last capture and re-shoots just the target rectangle, pixel by pixel.
+   */
+  function staleCheckBox(screenX, screenY, target) {
+    if (target !== undefined && target.width > 0 && target.height > 0) {
+      const width = Math.min(240, Math.round(target.width))
+      const height = Math.min(160, Math.round(target.height))
+      return { x: Math.round(target.x), y: Math.round(target.y), width, height }
+    }
+    return { x: Math.round(screenX - 60), y: Math.round(screenY - 60), width: 120, height: 120 }
+  }
+
+  async function verifyStalePoint(exec, screenX, screenY, target) {
+    const capture = captures.get(exec.agent?.id ?? '')
+    if (capture === undefined || typeof capture.captureId !== 'string' || capture.capturedRect === undefined) {
+      throw new Error('allow_stale 这次不生效：这张图没有可比的像素缓存（插件刚重载，或缓存已被新截图顶掉）。先重新截一张图再点。')
+    }
+    const was = capture.capturedRect
+    const now = { x: capture.screenX, y: capture.screenY, width: capture.screenWidth, height: capture.screenHeight }
+    if (now.x !== was.x || now.y !== was.y || now.width !== was.width || now.height !== was.height) {
+      throw new Error(`allow_stale 没放行：这张图拍下之后窗口位置或尺寸变了（${was.width}×${was.height} → ${now.width}×${now.height}），`
+        + '坐标已经对不上。先重新截一张图再点。')
+    }
+    const box = staleCheckBox(screenX, screenY, target)
+    let diff
+    try {
+      diff = await host.request('patchdiff', { captureId: capture.captureId, ...box }, 4_000)
+    } catch {
+      throw new Error('allow_stale 没放行：这一块重新取像素失败了，无法确认画面没变。先重新截一张图再点。')
+    }
+    if (diff?.ok !== true) {
+      if (diff?.reason === 'out-of-rect') {
+        throw new Error('allow_stale 没放行：要验的这块不在截图范围里（窗口可能动过或缩过）。先重新截一张图再点。')
+      }
+      throw new Error('allow_stale 这次不生效：这张图的像素缓存已经被新截图顶掉了。先重新截一张图再点。')
+    }
+    const ratio = typeof diff.ratio === 'number' ? diff.ratio : 0
+    if (ratio > 0.005) {
+      const ageSeconds = Math.round((Date.now() - (capture.shotAt ?? capture.at ?? Date.now())) / 1000)
+      throw new Error(`这块变了：目标周围 ${(ratio * 100).toFixed(1)}% 的像素和截图时不一样（截图是 ${ageSeconds} 秒前的），`
+        + 'allow_stale 没有放行，这次什么都没有做。先重新截一张图，确认目标还在再点。')
+    }
+    return ratio
   }
 
   /** Append one click record; never let logging break the click itself. */
@@ -3322,7 +3438,14 @@ export function apply(ctx, config) {
       allow_stale: {
         type: 'boolean',
         description: 'Accept a screenshot older than the coordinate time limit. Only for a target that provably did not '
-          + 'move; otherwise take a fresh screenshot.',
+          + 'move; otherwise take a fresh screenshot. The plugin still checks the pixels around the point and refuses '
+          + 'when they changed.',
+      },
+      confirm: {
+        type: 'string',
+        enum: ['yes'],
+        description: 'Only for an action whose target name says it destroys or sends something (删除 / 清空 / 覆盖 / 发送 / '
+          + '提交 / 支付 …). Without it such a click is refused. Do not set it unless the user asked for exactly that action.',
       },
     }),
     what: 'click the mouse',
@@ -3351,6 +3474,10 @@ export function apply(ctx, config) {
       let expectedLabel = ''
       let snappedNote = ''
       let input = {}
+      /** 瞄准点下命中的元素名：纯坐标点击没有 target/anchor 时，护栏只剩这一条线索。 */
+      let aimedName = ''
+      /** Chromium 的无障碍树刚启动时是冷的：命中会返回盖满窗口的容器。 */
+      let treeLooksCold = false
       if (targetSpec !== undefined) {
         const found = await resolveTarget(targetSpec, exec)
         expected = found.rect
@@ -3376,25 +3503,72 @@ export function apply(ctx, config) {
         aimed = { x: mapped.screenX, y: mapped.screenY }
         where = describePoint(space, x, y, mapped)
         input = { space, x, y }
+        // allow_stale 不等于"闭眼点"：先看这块像素还在不在，变了就拒。
+        if (args.allow_stale === true && mapped.ageMs > settings.coordinateTtlMs) {
+          await verifyStalePoint(exec, mapped.screenX, mapped.screenY)
+        }
         // A point read off a picture is an estimate; a control's centre is not.
         // Snapping is skipped for "move": that call is meant to preview a point.
         if (settings.clickSnap && args.button !== 'move') {
+          // Remember what sits under the aimed point first: that is the caller's
+          // intent, and it is the only honest basis for judging a snap afterwards.
+          // Taking `expected` from the snap result made the check self-confirming —
+          // a click pulled onto a neighbouring button still counted as a hit.
+          const aimedHit = await probeHit(mapped.screenX, mapped.screenY)
+          const aimedRect = hitRect(aimedHit)
+          const aimedKind = String(aimedHit?.controlType ?? '')
+          aimedName = hitLabel(aimedHit)
+          // Chromium builds its accessibility tree lazily: right after DSH restarts the
+          // whole window answers with one Group covering everything. Taking that as
+          // "the control under the point" would silently disable the landing check.
+          const captureForGuard = captures.get(exec.agent?.id ?? '')
+          const shotArea = (captureForGuard?.screenWidth ?? 0) * (captureForGuard?.screenHeight ?? 0)
+          const coversWhole = aimedRect !== undefined && shotArea > 0
+            && aimedRect.width * aimedRect.height >= shotArea * 0.9
+          if (coversWhole) treeLooksCold = true
+          const aimedIsControl = aimedRect !== undefined && !coversWhole
+            && !['Window', 'Pane', 'Document', 'Group', 'Custom'].includes(aimedKind)
           const snap = await snapPoint(mapped.screenX, mapped.screenY)
           if (snap !== undefined) {
             const offsetX = snap.x - mapped.screenX
             const offsetY = snap.y - mapped.screenY
+            const sameTarget = aimedIsControl
+              && aimedRect.x === snap.rect.x && aimedRect.y === snap.rect.y
+              && aimedRect.width === snap.rect.width && aimedRect.height === snap.rect.height
             mapped = { ...mapped, screenX: snap.x, screenY: snap.y }
-            expected = snap.rect
-            expectedLabel = snap.label
+            // Judge against what was aimed at, whenever that is a real control;
+            // fall back to the snap target only when the aim landed on a container.
+            if (aimedIsControl) {
+              expected = aimedRect
+              expectedLabel = hitLabel(aimedHit)
+            } else {
+              expected = snap.rect
+              expectedLabel = snap.label
+            }
             snappedNote = `\n吸附到 ${snap.label} 中心（${offsetX >= 0 ? '+' : ''}${offsetX}, ${offsetY >= 0 ? '+' : ''}${offsetY}）。`
+            if (!sameTarget) {
+              snappedNote += `\n⚠ 吸附目标和瞄准点下的不是同一个元素：瞄准点下是 ${hitLabel(aimedHit)}——若这不是你要的，改用 target 或 anchor 按名字点。`
+            }
           }
+        }
+      }
+      // 危险动作要第二个来源的确认：名字里带"删除/覆盖/发送"这一类词时，没 confirm 就不点。
+      // 只用在 click 上（键盘不动），名单短，宁可漏不可滥——一直弹的护栏会被第一个遇到它的人关掉。
+      if (args.button !== 'move' && args.confirm !== 'yes') {
+        const guardText = expectedLabel.length > 0 ? expectedLabel : aimedName
+        const guard = guardText.length > 0
+          ? DANGER_WORDS.find(word => guardText.toLowerCase().includes(word.toLowerCase()))
+          : undefined
+        if (guard !== undefined) {
+          throw new Error(`没点：这一步的目标是 ${guardText}，名字里有「${guard}」，可能是不可逆的动作。`
+            + '确认要执行就给这一步加 confirm:"yes"；想先看清楚就加 button:"move"（只移指针、回报命中，不按下）。')
         }
       }
       if (args.button === 'move') {
         await host.request('click', { x: mapped.screenX, y: mapped.screenY, button: 'move' })
         // 只看不动也是「在这一点上要知道压着什么」的场合：给了这一行，
         // 模型才敢用 move 预演后再真点。
-        const movedHit = await probeHit(mapped.screenX, mapped.screenY)
+        const movedHit = await probeHit(mapped.screenX, mapped.screenY, true)
         return `Moved the pointer to ${where}.\n${hitLine(movedHit)}`
       }
       await previewPoint(mapped.screenX, mapped.screenY)
@@ -3408,6 +3582,7 @@ export function apply(ctx, config) {
         y: mapped.screenY,
         button,
         clicks,
+        ancestors: true,
         ...panelArg,
       })
       // The cursor position is measured, not assumed: a window can refuse the
@@ -3424,8 +3599,11 @@ export function apply(ctx, config) {
       const slipped = first?.slipped === true
       const hit = slipped && first?.hitAfter !== undefined
         ? first.hitAfter
-        : await probeHit(mapped.screenX, mapped.screenY)
+        : await probeHit(mapped.screenX, mapped.screenY, true)
       const notes = []
+      if (treeLooksCold) {
+        notes.push('⚠ 这一点上无障碍树还没建好（命中返回的是盖满窗口的容器），这一下没有做落点核对；要确认结果就截图看。')
+      }
       const hitInteractive = CONTROL_HIT_TYPES.has(hit?.controlType ?? '')
         || IDEMPOTENT_HIT_TYPES.has(hit?.controlType ?? '')
       const missed = expected !== undefined && !pointInRect(landed.x, landed.y, expected)
@@ -3451,7 +3629,7 @@ export function apply(ctx, config) {
         const retry = await host.request('click', { x: centre.x, y: centre.y, button, clicks: 1, ...panelArg })
         retried = true
         notes.push(`已按目标中心 (${centre.x}, ${centre.y}) 重试一次。`)
-        finalHit = await probeHit(centre.x, centre.y)
+        finalHit = await probeHit(centre.x, centre.y, true)
         mapped = { ...mapped, screenX: centre.x, screenY: centre.y }
       }
       if (settings.verifyClick && expected !== undefined && before !== undefined) {
@@ -3461,10 +3639,15 @@ export function apply(ctx, config) {
           const settle = settings.settleMs > 0 ? Math.min(settings.settleMs, 300) : 150
           await new Promise((resolve) => { setTimeout(resolve, settle) })
           const after = await sampleSignature(mapped.screenX, mapped.screenY)
-          if (signatureChanged(before, after) === false) {
+          const changed = signatureChangeRatio(before, after)
+          if (changed !== undefined && changed <= 0.02) {
             notes.push(missed
               ? '⚠ 点完这一小块画面没有任何变化，而且落点不在目标里——大概没点中。'
               : '⚠ 落点在目标里，但这一小块画面没有变化：它可能在别处生效（菜单、对话框、状态栏），也可能本来就不改外观。要看结果就截图。')
+          } else if (changed !== undefined && changed >= 0.35) {
+            // A big repaint means the picture the caller is holding is already out of
+            // date in more places than the 15 s rule can see.
+            notes.push(`⚠ 这一小块有 ${Math.round(changed * 100)}% 的像素变了——界面动得比这张截图新，下一张图再点更稳。`)
           }
         }
       }
@@ -3540,7 +3723,7 @@ export function apply(ctx, config) {
         ...panel === undefined ? {} : { panel },
       })
       // 拖拽的起点才是「我抓住了什么」，所以只探测起点。
-      const hit = await probeHit(from.screenX, from.screenY)
+      const hit = await probeHit(from.screenX, from.screenY, true)
       return `Dragged with the ${result.button} button from ${describePoint(space, fromX, fromY, from)} `
         + `to ${describePoint(space, toX, toY, to)}.\n${hitLine(hit, '命中（拖动起点）')}`
     },

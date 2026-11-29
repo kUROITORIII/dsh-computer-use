@@ -385,6 +385,35 @@ public static class DshWin
         return list;
     }
 }
+
+// patchdiff: per-pixel compare of two 32bpp ARGB buffers (B,G,R,A byte order).
+// In C# because a PowerShell loop over 240x160 pixels takes hundreds of ms.
+public static class DshPatch
+{
+    public static int[] Compare(byte[] a, int strideA, byte[] b, int strideB, int width, int height, int threshold)
+    {
+        int changed = 0;
+        int maxDelta = 0;
+        for (int y = 0; y < height; y++)
+        {
+            int rowA = y * strideA;
+            int rowB = y * strideB;
+            for (int x = 0; x < width; x++)
+            {
+                int ia = rowA + x * 4;
+                int ib = rowB + x * 4;
+                int d = Math.Abs(a[ia] - b[ib]);
+                int d1 = Math.Abs(a[ia + 1] - b[ib + 1]);
+                int d2 = Math.Abs(a[ia + 2] - b[ib + 2]);
+                if (d1 > d) d = d1;
+                if (d2 > d) d = d2;
+                if (d > maxDelta) maxDelta = d;
+                if (d > threshold) changed++;
+            }
+        }
+        return new int[] { changed, maxDelta };
+    }
+}
 '@
 
 Add-Type -TypeDefinition $script:dshSource -Language CSharp | Out-Null
@@ -636,6 +665,119 @@ function Save-BitmapPng($bitmap, [string]$outPath) {
     $bitmap.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
 }
 
+# ---- 截图缓存 + patchdiff ----------------------------------------------------
+# allow_stale 要回答「目标附近和截图时还一样吗」。点采样的指纹打不中 1–2 px 的
+# 选中框，所以截图时把**下采样之前**的全分辨率位图留在常驻进程里（只留最近一张），
+# 点旧坐标前只重拍那一小块逐像素比。坐标一律是屏幕物理像素、截图当时的坐标系。
+$script:captureCache = $null
+$script:captureSerial = 0
+$script:captureCacheMaxPixels = 30000000
+
+function Set-CaptureCache($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [string]$kind, [long]$handle, [bool]$printed, $masks) {
+    $script:captureSerial = $script:captureSerial + 1
+    $id = 'c{0}-{1}' -f $script:captureSerial, [DateTime]::UtcNow.Ticks
+    if ($null -ne $script:captureCache) {
+        try { $script:captureCache.bitmap.Dispose() } catch { }
+        $script:captureCache = $null
+    }
+    if (([long]$width * [long]$height) -gt $script:captureCacheMaxPixels) { return $id }
+    try {
+        $copy = $bitmap.Clone((New-Object System.Drawing.Rectangle 0, 0, $width, $height), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $script:captureCache = [ordered]@{
+            id = $id; bitmap = $copy; x = $x; y = $y; width = $width; height = $height
+            kind = $kind; handle = $handle; printed = $printed; masks = @($masks)
+        }
+    } catch { $script:captureCache = $null }
+    return $id
+}
+
+function Get-BitmapBytes($bitmap, $rect) {
+    $data = $bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+        $stride = [Math]::Abs($data.Stride)
+        $bytes = New-Object 'System.Byte[]' ($stride * $rect.Height)
+        [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+    } finally {
+        $bitmap.UnlockBits($data)
+    }
+    return @{ bytes = $bytes; stride = $stride }
+}
+
+# patchdiff {captureId, x, y, width, height}
+#   -> {ok:true, captureId, x, y, width, height, ratio, maxDelta, changedPixels, tookMs}
+#   -> {ok:false, reason:'no-cache'|'id-mismatch'|'out-of-rect'}
+# 判据沿用 signatureChanged：任一通道差 >12 算这个像素变了。矩形被缓存范围裁过时，
+# 回的 x/y/width/height 是实际比对的那块。
+function Invoke-PatchDiff($argsIn) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $cache = $script:captureCache
+    $wantId = [string]$argsIn.captureId
+    if ($null -eq $cache) { return [ordered]@{ ok = $false; reason = 'no-cache'; captureId = $wantId } }
+    if ($wantId -ne $cache.id) { return [ordered]@{ ok = $false; reason = 'id-mismatch'; captureId = $wantId; cachedId = $cache.id } }
+    $left = [Math]::Max([int]$argsIn.x, [int]$cache.x)
+    $top = [Math]::Max([int]$argsIn.y, [int]$cache.y)
+    $right = [Math]::Min([int]$argsIn.x + [int]$argsIn.width, [int]$cache.x + [int]$cache.width)
+    $bottom = [Math]::Min([int]$argsIn.y + [int]$argsIn.height, [int]$cache.y + [int]$cache.height)
+    $w = $right - $left
+    $h = $bottom - $top
+    if ($w -le 0 -or $h -le 0) { return [ordered]@{ ok = $false; reason = 'out-of-rect'; captureId = $wantId } }
+    $local = New-Object System.Drawing.Rectangle ($left - [int]$cache.x), ($top - [int]$cache.y), $w, $h
+
+    # 重拍方式跟截图时一致：PrintWindow 截的窗口还用 PrintWindow（被遮住时屏幕上
+    # 看到的不是它），其余直接从屏幕拷这一小块。
+    $fresh = $null
+    $freshRect = $null
+    try {
+        if ($cache.kind -eq 'window' -and $cache.printed -and $cache.handle -ne 0) {
+            $box = [DshWin]::VisibleRectOf($cache.handle)
+            if ($null -eq $box -or [int]$box[2] -ne [int]$cache.width -or [int]$box[3] -ne [int]$cache.height) {
+                # 窗口没了或尺寸变了：缓存的局部坐标不再对得上。
+                return [ordered]@{ ok = $false; reason = 'out-of-rect'; captureId = $wantId }
+            }
+            $fresh = New-Object System.Drawing.Bitmap ([int]$box[2]), ([int]$box[3])
+            $graphics = [System.Drawing.Graphics]::FromImage($fresh)
+            $hdc = $graphics.GetHdc()
+            try { $null = [DshWin]::PrintWindow([IntPtr]$cache.handle, $hdc, 2) } finally { $graphics.ReleaseHdc($hdc); $graphics.Dispose() }
+            $freshRect = $local
+        } else {
+            $fresh = New-Object System.Drawing.Bitmap $w, $h
+            $graphics = [System.Drawing.Graphics]::FromImage($fresh)
+            try {
+                $graphics.CopyFromScreen($left, $top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+                # 截图时涂平的自家浮层，重拍时同样涂平，否则它的重绘会被算成「变了」。
+                if (@($cache.masks).Count -gt 0) {
+                    $fill = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 24, 26, 30))
+                    try {
+                        foreach ($mask in @($cache.masks)) {
+                            if ($null -eq $mask -or [int]$mask.width -le 0 -or [int]$mask.height -le 0) { continue }
+                            $graphics.FillRectangle($fill, ([int]$mask.x - $left), ([int]$mask.y - $top), [int]$mask.width, [int]$mask.height)
+                        }
+                    } finally { $fill.Dispose() }
+                }
+            } finally { $graphics.Dispose() }
+            $freshRect = New-Object System.Drawing.Rectangle 0, 0, $w, $h
+        }
+        $a = Get-BitmapBytes $cache.bitmap $local
+        $b = Get-BitmapBytes $fresh $freshRect
+        $result = [DshPatch]::Compare($a.bytes, $a.stride, $b.bytes, $b.stride, $w, $h, 12)
+    } finally {
+        if ($null -ne $fresh) { $fresh.Dispose() }
+    }
+    $total = $w * $h
+    return [ordered]@{
+        ok            = $true
+        captureId     = $wantId
+        x             = $left
+        y             = $top
+        width         = $w
+        height        = $h
+        ratio         = [Math]::Round($result[0] / $total, 5)
+        maxDelta      = $result[1]
+        changedPixels = $result[0]
+        tookMs        = [int]$watch.ElapsedMilliseconds
+    }
+}
+
 # computer_zoom: one rectangle of the screen (or of a window) at native
 # resolution. Only a region wider than maxWidth is scaled, and by then it is
 # usually a narrow strip, so the text inside it stays legible.
@@ -648,6 +790,13 @@ function Invoke-ZoomShot($argsIn) {
     $output = $null
     try {
         $cropped = Get-CroppedBitmap $source ([int]$argsIn.x) ([int]$argsIn.y) ([int]$argsIn.width) ([int]$argsIn.height)
+        $zoomMasks = @()
+        if ($source.kind -eq 'screen') {
+            if ($null -ne $argsIn.masks) { $zoomMasks = @($argsIn.masks) } elseif ($null -ne $argsIn.mask) { $zoomMasks = @($argsIn.mask) }
+        }
+        $zoomHandle = 0
+        if ($null -ne $source.handle) { $zoomHandle = [long]$source.handle }
+        $captureId = Set-CaptureCache $cropped.bitmap ([int]$cropped.x) ([int]$cropped.y) ([int]$cropped.width) ([int]$cropped.height) ([string]$source.kind) $zoomHandle ($source.printed -eq $true) $zoomMasks
         $output = $cropped.bitmap
         $imageWidth = [int]$cropped.width
         $imageHeight = [int]$cropped.height
@@ -675,6 +824,7 @@ function Invoke-ZoomShot($argsIn) {
     }
     return [ordered]@{
         path        = [string]$argsIn.outPath
+        captureId   = $captureId
         kind        = $source.kind
         handle      = $(if ($null -ne $source.handle) { $source.handle } else { 0 })
         title       = $(if ($null -ne $source.title) { $source.title } else { '' })
@@ -987,6 +1137,9 @@ function Invoke-Screenshot($argsIn) {
         }
     }
 
+    # 下采样之前留一份全分辨率给 patchdiff（涂平之后，浮层两边都一样是平的）。
+    $captureId = Set-CaptureCache $bitmap $bounds.X $bounds.Y $bounds.Width $bounds.Height 'screen' 0 $false $maskList
+
     $scale = 1.0
     if ($maxWidth -gt 0 -and $bounds.Width -gt $maxWidth) { $scale = $maxWidth / $bounds.Width }
     $imageWidth = [int][Math]::Round($bounds.Width * $scale)
@@ -1018,6 +1171,7 @@ function Invoke-Screenshot($argsIn) {
 
     return [ordered]@{
         path = [string]$argsIn.outPath
+        captureId = $captureId
         monitor = $monitor
         screenX = $bounds.X
         screenY = $bounds.Y
@@ -1250,6 +1404,8 @@ function Invoke-WindowShot($argsIn) {
         }
     }
 
+    $captureId = Set-CaptureCache $bitmap $windowX $windowY $width $height 'window' $handle ([bool]$printOk) @()
+
     $scale = 1.0
     if ($maxWidth -gt 0 -and $width -gt $maxWidth) { $scale = $maxWidth / $width }
     $imageWidth = [int][Math]::Round($width * $scale)
@@ -1275,6 +1431,7 @@ function Invoke-WindowShot($argsIn) {
 
     return [ordered]@{
         path        = [string]$argsIn.outPath
+        captureId   = $captureId
         handle      = $handle
         x           = $windowX
         y           = $windowY
@@ -1408,7 +1565,29 @@ function Initialize-Uia {
     $script:uiaLoaded = $true
 }
 
-function Get-HitAt([int]$x, [int]$y) {
+function Get-HitAncestors($element, [int]$limit) {
+    # 最近的在前，最多 $limit 层；只给「这块属于谁」用，取不到就少给几层，不抛。
+    # 每层一次跨进程 UIA 调用，所以只在调用方明确要时才走（ancestors:true）。
+    $list = New-Object System.Collections.ArrayList
+    try {
+        $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $node = $element
+        while ($list.Count -lt $limit) {
+            $node = $walker.GetParent($node)
+            if ($null -eq $node -or [System.Windows.Automation.Automation]::Compare($node, $root)) { break }
+            $info = $node.Current
+            $entry = [ordered]@{
+                type = ([string]$info.ControlType.ProgrammaticName) -replace '^ControlType\.', ''
+                name = [string]$info.Name
+            }
+            $null = $list.Add($entry)
+        }
+    } catch { }
+    return , $list.ToArray()
+}
+
+function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false) {
     Initialize-Uia
     $point = New-Object System.Windows.Point ([double]$x), ([double]$y)
     # 辅助进程是 STA 启动的（host.js 传了 -Sta），UIA 客户端要求这个线程模型。
@@ -1434,7 +1613,7 @@ function Get-HitAt([int]$x, [int]$y) {
         $root = [DshWin]::RootAt($x, $y)
         if ($root -ne 0) { $windowTitle = [DshWin]::WindowTitle($root) }
     } catch { }
-    return [ordered]@{
+    $hit = [ordered]@{
         x           = $x
         y           = $y
         controlType = $kind
@@ -1445,12 +1624,16 @@ function Get-HitAt([int]$x, [int]$y) {
         hwnd        = $root
         window      = $windowTitle
     }
+    if ($withAncestors) { $hit.ancestors = Get-HitAncestors $element 2 }
+    return $hit
 }
 
 # 单点：{x, y} -> {controlType, name, class, processId}
 # 多点：{points: [{x, y}, ...]} -> {hits: [...]}，一个请求问完所有候选行，
 # 省掉 anchor 解析时每个候选一次的往返；单点失败只让那一项 ok=false。
 function Invoke-Hit($argsIn) {
+    # ancestors:true 时每个命中多带最多 2 层祖先 [{type,name}]；默认不带（吸附探测高频调用）。
+    $withAncestors = $argsIn.ancestors -eq $true
     if ($null -ne $argsIn.points) {
         $hits = New-Object System.Collections.ArrayList
         foreach ($point in @($argsIn.points)) {
@@ -1459,7 +1642,7 @@ function Invoke-Hit($argsIn) {
             $px = [int]$point.x
             $py = [int]$point.y
             try {
-                $hit = Get-HitAt $px $py
+                $hit = Get-HitAt $px $py $withAncestors
                 $hit.ok = $true
                 $null = $hits.Add($hit)
             } catch {
@@ -1473,7 +1656,7 @@ function Invoke-Hit($argsIn) {
         }
         return [ordered]@{ count = $hits.Count; hits = $hits }
     }
-    $single = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y)
+    $single = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) $withAncestors
     $single.ok = $true
     return $single
 }
@@ -2023,6 +2206,7 @@ function Invoke-Request($request) {
         'uitree' { return Get-UiTree ([long]$argsIn.handle) ([int]$argsIn.depth) ([int]$argsIn.limit) }
         'uiact' { return Invoke-UiAct $argsIn }
         'hit' { return Invoke-Hit $argsIn }
+        'patchdiff' { return Invoke-PatchDiff $argsIn }
         'signature' { return Invoke-Signature $argsIn }
         'zoomshot' { return Invoke-ZoomShot $argsIn }
         'ocr' { return Invoke-OcrShot $argsIn }
@@ -2051,7 +2235,8 @@ function Invoke-Request($request) {
                 # 那会把「点到了下面的按钮」错报成「点到了自己的卡片」——
                 # 模型据此以为没点中，会再点一次，重复触发动作。
                 $hitAfter = $null
-                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) } catch { }
+                # 穿透状态下只有这一次机会读到下面是谁，所以 click 也认 ancestors:true。
+                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) ($argsIn.ancestors -eq $true) } catch { }
                 if ($result -is [System.Collections.IDictionary]) {
                     $result['slipped'] = $true
                     if ($null -ne $hitBefore) { $result['hitBefore'] = $hitBefore }
@@ -2148,6 +2333,22 @@ function Write-Response($payload) {
 }
 
 Write-Response ([ordered]@{ ready = $true; platform = 'win32'; dpi = $dpiMode; pid = $PID })
+
+# 预热：Chromium 系窗口的无障碍树是第一次有 UIA 客户端来问时才建的，建好之前
+# FromPoint 只回一个盖满全窗的无名 Group——吸附和落点核对都会读错。启动时对前台
+# 窗口中心先问一次，让它开始建树。只读、失败就吞，不影响任何 op。
+try {
+    Initialize-Uia
+    $warmHandle = [DshWin]::Foreground()
+    if ($warmHandle -ne 0) {
+        $warmBox = [DshWin]::VisibleRectOf($warmHandle)
+        if ($null -ne $warmBox -and [int]$warmBox[2] -gt 0 -and [int]$warmBox[3] -gt 0) {
+            $warmX = [int]$warmBox[0] + [int]([int]$warmBox[2] / 2)
+            $warmY = [int]$warmBox[1] + [int]([int]$warmBox[3] / 2)
+            $null = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point ([double]$warmX), ([double]$warmY)))
+        }
+    }
+} catch { }
 
 while ($true) {
     $line = $script:stdinReader.ReadLine()
