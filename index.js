@@ -283,7 +283,7 @@ export const Config = z.object({
   mirror: boolField(true, '把会话内容镜像到卡片上'),
   maxImageWidth: numberField(1596, '截图下采样宽度；1596 正好贴模型 patch 网格，改大只会更贵'),
   dedupeShots: boolField(true, '画面没变时不给新图、只回一行字'),
-  changeRect: boolField(true, '同一目标再次截图时只回变化的那块（带原点，坐标仍按整帧算）'),
+  changeRect: boolField(true, '同一目标再次截图时只回变化的那块（1:1；坐标仍按"这张图的像素"算，和整帧一样）'),
   settleMs: numberField(180, '动作后等多久再截图（等界面重绘）'),
   coordinateTtlMs: numberField(15_000, '截图坐标多旧就作废（点击/拖动前）；旧图会被拒绝，除非显式允许'),
   clickSnap: boolField(true, '点击前把坐标吸附到附近控件的正中心'),
@@ -577,6 +577,11 @@ export function apply(ctx, config) {
     try {
       const cardWasAllowed = settings.effects.card
       settings = resolveSettings(config)
+      // 停靠/悬浮的热键切换是运行时的选择，不能被下一次配置重读抹掉（见 dock-toggle）。
+      if (windowModeOverride !== null) {
+        settings.windowMode = windowModeOverride
+        settings.dockWindow = windowModeOverride === 'dock'
+      }
       presence.setPolicy(settings.effects)
       presence.setAccent(ACCENTS[settings.accent])
       presence.setPauseHotkey(settings.pauseHotkey)
@@ -613,9 +618,24 @@ export function apply(ctx, config) {
     const home = process.env.DSH_HOME ?? path.join(homedir(), '.dsh')
     return path.join(home, 'computer-use-journal.md')
   }
-  let consecutiveFailures = 0
+  /**
+   * 连续失败计数，按会话分开。原来只有一个全局数：A 会话连错三次，B 会话第一步就被
+   * 「连续 3 次失败」拒掉；B 随便截一张图，又把 A 的熔断清掉。
+   */
+  const failureCounts = new Map()
+  const failureKey = (exec) => exec?.agent?.id ?? ''
+  function failuresOf(exec) {
+    return failureCounts.get(failureKey(exec)) ?? 0
+  }
+  function setFailures(exec, value) {
+    const key = failureKey(exec)
+    if (value <= 0) failureCounts.delete(key)
+    else failureCounts.set(key, value)
+  }
   /** Saved geometry while this window is docked in the corner. */
   let docked = null
+  /** Runtime dock/float choice from the hotkey; null means "follow the config". */
+  let windowModeOverride = null
   /** What each in-flight approval is about, keyed by call id and read by the overlay. */
   const pendingIntents = new Map()
   /** Latest foreground window label, used as the permission card's application chip. */
@@ -1052,7 +1072,10 @@ export function apply(ctx, config) {
   // config file: dock (the conversation window takes the corner) and float (only
   // a card appears and the window is left exactly where the user put it).
   presence.on('dock-toggle', async () => {
-    settings.windowMode = settings.windowMode === 'dock' ? 'float' : 'dock'
+    // 记在模块级变量里：settings 会在每次 host 请求前被 refreshSettings() 用配置重建，
+    // 只改 settings 的话，切到悬浮后的下一次工具调用就又停靠回去了。
+    windowModeOverride = settings.windowMode === 'dock' ? 'float' : 'dock'
+    settings.windowMode = windowModeOverride
     settings.dockWindow = settings.windowMode === 'dock'
     if (settings.windowMode === 'float' && docked !== null) {
       await undockSelf()
@@ -1223,7 +1246,8 @@ export function apply(ctx, config) {
         presence.action('user', `你：${clipText(text, 160)}`)
       }
       // A fresh instruction from the user clears the stuck-run breaker.
-      consecutiveFailures = 0
+      // 计数按会话分开，这里全清：用户开口了，谁都不该还卡在上一次失败里。
+      failureCounts.clear()
       return
     }
     if (event.type === 'assistant/message') {
@@ -1336,9 +1360,17 @@ export function apply(ctx, config) {
       // The idle interval and a docked window would outlive the plugin: stop the
       // timer and hand the window back before the helper processes go away.
       if (idleTimerHandle !== null) { clearInterval(idleTimerHandle); idleTimerHandle = null }
-      void undockSelf().catch(() => { })
-      presence.dispose()
-      host.dispose()
+      // 先让停靠窗口还原（它要跟 host 说话），再收 helper。原来的顺序反了：
+      // undock 的请求全排在 dispose 之后，两次还原都失败，停靠位置还留在盘上。
+      let closed = false
+      const finish = () => {
+        if (closed) return
+        closed = true
+        presence.dispose()
+        host.dispose()
+      }
+      void undockSelf().catch(() => { }).finally(finish)
+      setTimeout(finish, 3_000)
       captures.clear()
       approvedSessions.clear()
       pendingIntents.clear()
@@ -1405,7 +1437,9 @@ export function apply(ctx, config) {
     }
     if (!danger && settings.approval === 'once-per-session' && approvedSessions.has(agent.id)) return
     const approval = ctx.get('approval')
-    if (approval === undefined) return
+    // 没有 approval 服务时，普通输入照旧放行；危险动作不能在这里悄悄放行——
+    // 先走下面的浮层卡片，卡片也没有就由「danger 必须拒绝」那一句拦住。
+    if (approval === undefined && !danger) return
     // Ask in the floating card first: that is the surface the user is already
     // watching while the agent drives the desktop. Docked mode keeps that card
     // collapsed, so without bringing it back the question would have nowhere to
@@ -1497,43 +1531,44 @@ export function apply(ctx, config) {
    * the screen and a real click landed there — which once minimised every window.
    * Only a zoom may clamp, and it says so in its result.
    */
-  function toScreen(exec, x, y, space, options = {}) {
+  async function toScreen(exec, x, y, space, options = {}) {
+    // 边界来自真实显示器集合，不是常量：副屏可能在主屏左边（负坐标）。
+    const bounds = await screenBounds()
+    const outsideBounds = (px, py) => options.clamp !== true
+      && (px < bounds.left || py < bounds.top
+        || px > bounds.left + bounds.width - 1 || py > bounds.top + bounds.height - 1)
+    const refuseOutside = (px, py) => {
+      throw new Error(`坐标 (${px}, ${py}) 不在任何显示器里（虚拟桌面 ${bounds.left},${bounds.top} ${bounds.width}×${bounds.height}）——这次什么都没做。`
+        + '这类数字通常是坐标空间搞混了（图内像素当成了屏幕像素），或 OCR 行抄错一位；先重新截图 / 重新识别再点。')
+    }
     if (space === 'screen') {
-      return { screenX: Math.round(x), screenY: Math.round(y), clamped: false, mapped: false, literal: true }
+      const sx = Math.round(x)
+      const sy = Math.round(y)
+      // 这两条路以前直接放行，越界值被 host 的 MoveAbs 钳到屏幕角——正是那次
+      // 「(5000,5000) 结果最小化了所有窗口」的走法。
+      if (outsideBounds(sx, sy)) refuseOutside(sx, sy)
+      return { screenX: sx, screenY: sy, clamped: false, mapped: false, literal: true }
     }
     const capture = captures.get(exec.agent?.id ?? '')
     if (capture === undefined) {
       // Without a capture the number is taken literally as a screen pixel. That is
       // the right reading of UIA coordinates, and it must be said out loud.
-      return { screenX: Math.round(x), screenY: Math.round(y), clamped: false, mapped: false }
+      const sx = Math.round(x)
+      const sy = Math.round(y)
+      if (outsideBounds(sx, sy)) refuseOutside(sx, sy)
+      return { screenX: sx, screenY: sy, clamped: false, mapped: false }
     }
-    // A changed-part capture is 1:1 but covers only a slice of the frame, and the
-    // summary tells the model to pass screen pixels. So its numbers are already
-    // absolute: adding screenX here would add the origin a second time, which is the
-    // "seen one place, clicked another" failure this whole path exists to prevent.
-    // A point outside the slice is refused with the bounds printed, because a model
-    // that forgot the origin lands at (0,0)-ish rather than somewhere plausible.
-    if (capture.absolute === true) {
-      const frame = capture.frame ?? { x: capture.screenX, y: capture.screenY, width: capture.screenWidth, height: capture.screenHeight }
-      const ax = Math.round(x)
-      const ay = Math.round(y)
-      if (options.clamp !== true
-        && (ax < frame.x || ay < frame.y
-          || ax > frame.x + frame.width - 1 || ay > frame.y + frame.height - 1)) {
-        throw new Error(
-          `坐标 (${ax}, ${ay}) 不在这一帧里（帧是 ${frame.x},${frame.y} ${frame.width}×${frame.height}）——这次什么都没做。`
-          + `上一张图只是变化的那一块，覆盖 ${capture.crop?.x ?? capture.screenX},${capture.crop?.y ?? capture.screenY} ${capture.imageWidth}×${capture.imageHeight}；`
-          + '坐标要按整帧算：把在图上量到的点加上裁剪原点，或者重新截一张整帧图再给坐标。',
-        )
-      }
-      const absoluteAge = Date.now() - (capture.shotAt ?? capture.at ?? Date.now())
-      if (options.strictAge === true && absoluteAge > settings.coordinateTtlMs && options.allowStale !== true) {
-        throw new Error(
-          `上一张截图是 ${(absoluteAge / 1000).toFixed(1)} 秒前拍的，超过了 ${(settings.coordinateTtlMs / 1000).toFixed(0)} 秒的时效——`
-          + '界面可能已经变了，这次什么都没有做。先重新截一张图再点；如果确认画面没动，给这一步加 allow_stale:true。',
-        )
-      }
-      return { screenX: ax, screenY: ay, clamped: false, mapped: true, ageMs: absoluteAge, absolute: true }
+    // 截图之后窗口被最大化 / 还原 / 拖过边：图的像素与当前屏幕尺寸的比例已经变了，
+    // 拿旧图量出来的点会被按新尺寸等比拉伸（左对齐的内容其实一动没动），落到哪里
+    // 全凭运气。宁可拒绝一次，也不按一条已经不对的换算去点。
+    const sizeAtShot = capture.sizeAtShot
+    if (sizeAtShot !== undefined
+      && (Math.abs((capture.screenWidth ?? 0) - sizeAtShot.width) > 1
+        || Math.abs((capture.screenHeight ?? 0) - sizeAtShot.height) > 1)) {
+      throw new Error(
+        `截图之后窗口尺寸变了（${sizeAtShot.width}×${sizeAtShot.height} → ${capture.screenWidth}×${capture.screenHeight}），`
+        + '这张图的换算已经对不上——重新截一张再点，这次什么都没做。',
+      )
     }
     const maxX = Math.max(0, capture.imageWidth - 1)
     const maxY = Math.max(0, capture.imageHeight - 1)
@@ -1661,9 +1696,10 @@ export function apply(ctx, config) {
         // The user's brake comes first: while paused there is nothing to attempt,
         // so this must not reach the approval card or the failure counter.
         if (paused) throw new PausedError(PAUSE_ERROR)
-        if (consecutiveFailures >= settings.failureLimit) {
+        const failures = failuresOf(exec)
+        if (failures >= settings.failureLimit) {
           throw new Error(
-            `已暂停：连续 ${consecutiveFailures} 次动作失败。先用 computer_screenshot 看清屏幕，把卡住的地方告诉用户，再决定下一步。`,
+            `已暂停：连续 ${failures} 次动作失败。先用 computer_screenshot 看清屏幕，把卡住的地方告诉用户，再决定下一步。`,
           )
         }
         await beginPresence(exec, `正在${whatZh}…`)
@@ -1682,7 +1718,7 @@ export function apply(ctx, config) {
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
           try {
             const summary = await runWithTimeout(() => perform(input, exec), settings.stepTimeoutMs)
-            consecutiveFailures = 0
+            setFailures(exec, 0)
             presence.action('input', clipText(summary, 90), undefined, 'act')
             return { summary: `${summary}${focusNote}` }
           } catch (error) {
@@ -1697,11 +1733,12 @@ export function apply(ctx, config) {
             break
           }
         }
-        consecutiveFailures += 1
+        setFailures(exec, failuresOf(exec) + 1)
+        const streak = failuresOf(exec)
         const reason = failure?.message ?? '未知错误'
-        const breakerTripped = consecutiveFailures >= settings.failureLimit
+        const breakerTripped = streak >= settings.failureLimit
         const message = breakerTripped
-          ? `${reason}（已连续失败 ${consecutiveFailures} 次，动作已暂停：先截图确认屏幕现状，再向用户说明卡在哪）`
+          ? `${reason}（已连续失败 ${streak} 次，动作已暂停：先截图确认屏幕现状，再向用户说明卡在哪）`
           : reason
         presence.action('error', breakerTripped ? `已暂停：${message}` : `失败：${message}`)
         throw new Error(message)
@@ -1770,27 +1807,8 @@ export function apply(ctx, config) {
    * tiny image covered the whole window.
    */
   function reanchorCapture(capture, rect) {
-    // 变化矩形：坐标按整帧算，跟着窗口走的是「裁剪框相对窗口左上角」的偏移，
-    // 不是裁剪框的尺寸。原来这里会把 screenX/Y 覆盖成窗口原点，于是报错里
-    // 说的"这张图覆盖哪里"会变成整窗，指针却按裁剪原点算——两句话对不上。
-    if (capture.absolute === true && capture.crop !== undefined && capture.frame !== undefined) {
-      const dx = capture.crop.x - capture.frame.x
-      const dy = capture.crop.y - capture.frame.y
-      capture.frame = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-      capture.crop = {
-        ...capture.crop,
-        x: rect.x + dx,
-        y: rect.y + dy,
-        frameX: rect.x,
-        frameY: rect.y,
-        frameWidth: rect.width,
-        frameHeight: rect.height,
-      }
-      capture.screenX = capture.crop.x
-      capture.screenY = capture.crop.y
-      capture.at = Date.now()
-      return
-    }
+    // 变化矩形（裁剪图）也走这一条：它的坐标按"图内像素"读，(0,0) 是那一块的
+    // 左上角；窗口被拖动时，要跟着换的是这一块相对窗口左上角的偏移。
     const regionOffsetX = Number.isInteger(capture.regionOffsetX) ? capture.regionOffsetX : undefined
     capture.screenX = rect.x + (regionOffsetX ?? 0)
     capture.screenY = rect.y + (Number.isInteger(capture.regionOffsetY) ? capture.regionOffsetY : 0)
@@ -1988,6 +2006,21 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 没有快照时，按 path 就地读一次名字。护栏需要名字才知道按的是什么；
+   * 读不到就返回空串，调用方会如实说「没有名字可核对」，而不是假装查过。
+   */
+  async function resolveUiName(handle, path) {
+    try {
+      const tree = await host.request('uitree', { handle, depth: 12, limit: 800 }, 8_000)
+      const element = (tree?.elements ?? []).find(row => String(row.path) === path)
+      if (element === undefined) return ''
+      return `${element.type}「${String(element.name ?? '')}」`
+    } catch {
+      return ''
+    }
+  }
+
+  /**
    * Run one UI Automation action. A path that no longer resolves is the same
    * situation as an outdated snapshot — the control the model meant is gone — so
    * it is reported with the same STALE_REF prefix instead of as a generic error
@@ -2106,9 +2139,9 @@ export function apply(ctx, config) {
     // A region capture reports its own rectangle, so both shapes of response are
     // read from the one field that is always the region when one was asked for.
     const direct = isWindow || isRegion
-    // 裁剪图：host 回的是整帧里的一块，1:1 像素。坐标空间跟着改成这一块，
-    // 但对外仍是屏幕物理像素（mapping 那句会写"加原点"），所以不会出现
-    // "局部图 + 缩放"两层换算——那是点偏的来源。
+    // 裁剪图：host 回的是整帧里的一块，1:1 像素。它和别的图一样按"图内像素"读，
+    // (0,0) 就是这一块的左上角；screenX/Y 记的正是这一块在屏幕上的位置，换算时加
+    // 一次就够（0.30.31 曾经改成"按整屏绝对坐标"，和模型手里的其它图不一致）。
     const crop = captured.crop !== null && typeof captured.crop === 'object' ? captured.crop : undefined
     let screenWidth = direct ? captured.width : captured.screenWidth
     let screenHeight = direct ? captured.height : captured.screenHeight
@@ -2137,6 +2170,8 @@ export function apply(ctx, config) {
       screenHeight,
       imageWidth: captured.imageWidth,
       imageHeight: captured.imageHeight,
+      // 拍照那一刻的屏幕矩形尺寸；窗口之后被缩放时，这张图的比例就作废了（见 toScreen）。
+      sizeAtShot: { width: screenWidth, height: screenHeight },
       // `at` moves whenever the geometry is re-read; `shotAt` only when pixels are
       // taken (or proven identical), and that is the age the model is told about.
       at: Date.now(),
@@ -2158,16 +2193,12 @@ export function apply(ctx, config) {
         : {},
       ...isWindow
         ? { handle: windowHandle, title: captured.title ?? '', process: captured.process ?? '' }
-        : {},
-      // 这张图是整帧里的一块时，把它的位置和整帧一起记下来，后面的摘要和
-      // 「没有变化」那句话才不会把局部说成整帧。
+        : { monitor },
+      // 这张图是整帧里的一块。坐标跟所有图一样按"图内像素"读，(0,0) 就是这一块
+      // 的左上角；窗口图还要记住这一块在窗口里的偏移，窗口被拖动时才能跟着走。
       ...crop === undefined
         ? {}
         : {
-            // 这张图的坐标按整帧算（`absolute`），`frame` 是合法范围的来源；
-            // `crop` 只是摘要里怎么讲这张图。
-            absolute: true,
-            frame: { x: crop.frameX, y: crop.frameY, width: crop.frameWidth, height: crop.frameHeight },
             crop: {
               x: crop.x,
               y: crop.y,
@@ -2178,6 +2209,9 @@ export function apply(ctx, config) {
               frameWidth: crop.frameWidth,
               frameHeight: crop.frameHeight,
             },
+            ...isWindow
+              ? { regionOffsetX: crop.x - crop.frameX, regionOffsetY: crop.y - crop.frameY }
+              : {},
           },
     }
     const ratio = captured.imageWidth / screenWidth
@@ -2188,8 +2222,8 @@ export function apply(ctx, config) {
     const mapping = crop !== undefined
       ? `This image is only the part that changed, at 1:1 with the screen: it covers screen `
         + `(${crop.x},${crop.y}) to (${crop.x + crop.width - 1},${crop.y + crop.height - 1}). `
-        + `computer_click, computer_drag and computer_scroll take physical screen pixels, so add `
-        + `(${crop.x},${crop.y}) to any point you measure in this image.`
+        + `Coordinates are read in this image like in any other picture: (0,0) is the top-left of `
+        + `the changed part, not of the screen.`
       : `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
         + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
         + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
@@ -2202,13 +2236,15 @@ export function apply(ctx, config) {
     const keptMatches = kept !== undefined
       && kept.kind === record.kind
       && kept.handle === record.handle
+      // 两块同分辨率的屏：不看是哪一块，就会拿 1 号屏的"没变化"配上 2 号屏的坐标。
+      && (kept.monitor ?? null) === (record.monitor ?? null)
       && kept.imageWidth === record.imageWidth
       && kept.imageHeight === record.imageHeight
       && (kept.regionOffsetX ?? null) === (record.regionOffsetX ?? null)
       && (kept.regionOffsetY ?? null) === (record.regionOffsetY ?? null)
     if (unchanged && keptMatches) {
       presence.action('capture', '画面没有变化（未附新图）')
-      consecutiveFailures = 0
+      setFailures(exec, 0)
       // The pixels were just proven identical to what the model already holds, so
       // that picture is current again — otherwise a long turn would keep warning
       // about an image it has already re-verified.
@@ -2305,7 +2341,7 @@ export function apply(ctx, config) {
       }
     } catch { /* the feed preview is optional */ }
     // Looking at the screen is how a stuck run recovers, so it clears the count.
-    consecutiveFailures = 0
+    setFailures(exec, 0)
     return {
       record,
       unchanged: false,
@@ -2463,31 +2499,38 @@ export function apply(ctx, config) {
         const wantGone = input.state === 'disappear'
         const deadline = Date.now() + timeoutMs
         let lastCount = -1
+        let lastScanned = 0
         while (Date.now() < deadline) {
-          let tree
+          let rows = []
+          let scanned = 0
+          let failure
           try {
-            let target = handle
-            if (target === undefined) {
-              const listed = await host.request('windows')
-              target = listed?.windows?.find(entry => entry.active === true)?.handle
-            }
+            const target = await watchHandle({ handle }, exec)
             if (!Number.isInteger(target)) throw new Error('no window to watch: pass `window`')
-            tree = await host.request('uitree', { handle: target, depth: 8, limit: 120 })
+            const found = await findControlsByName(target, needle, '', false)
+            scanned = found.scanned
+            rows = found.rows.filter(row => row.offscreen !== true)
           } catch (error) {
-            if (Date.now() >= deadline) throw error
+            failure = error
+          }
+          if (failure !== undefined) {
+            if (Date.now() >= deadline) throw failure
             await new Promise(resolve => setTimeout(resolve, 400))
             continue
           }
-          const matches = (tree.elements ?? []).filter(element => String(element.name ?? '').toLowerCase().includes(needle))
-          const visible = matches.filter(element => element.offscreen !== true)
-          lastCount = visible.length
-          const present = visible.length > 0
-          if (wantGone ? !present : present) {
-            const label = visible[0]?.name ?? input.name
+          lastCount = rows.length
+          lastScanned = scanned
+          const present = rows.length > 0
+          // 「这一轮没看到」不等于「它不在了」：树什么东西都没扫到（冷淡、窗口在
+          // 重建）时不能算消失，否则 disappear 会在第一轮就报「已经消失」。
+          // 0.30.32 之前这里用 depth 8 的树走法，Electron 窗口第 13 层的东西永远
+          // 看不见 —— appear 等不到、disappear 第一轮就成功，两头都错。
+          if (wantGone ? !present && scanned > 0 : present) {
+            const label = rows[0]?.name ?? input.name
             toolRow(`等到了：${wantGone ? '「' + label + '」已消失' : '「' + label + '」出现了'}`)
             return {
               summary: wantGone
-                ? `「${label}」已经消失（用时约 ${Math.round((timeoutMs - (deadline - Date.now())) / 100) / 10} 秒）。`
+                ? `「${label}」已经消失（用时约 ${Math.round((timeoutMs - (deadline - Date.now())) / 100) / 10} 秒；树扫了 ${scanned} 个元素没有它）。`
                 : `「${label}」已经出现（用时约 ${Math.round((timeoutMs - (deadline - Date.now())) / 100) / 10} 秒）。`,
             }
           }
@@ -2495,7 +2538,7 @@ export function apply(ctx, config) {
         }
         return {
           summary: `等了 ${Math.round(timeoutMs / 1000)} 秒，没有等到名字包含「${input.name}」的控件`
-            + (lastCount > 0 ? `（当前有 ${lastCount} 个近似项，可能名字不同）` : '')
+            + (lastCount > 0 ? `（当前有 ${lastCount} 个近似项，可能名字不同）` : `（最后一轮树扫了 ${lastScanned} 个元素）`)
             + '。先截一张图看看现在的界面。',
         }
       }
@@ -2665,6 +2708,12 @@ export function apply(ctx, config) {
         type: 'string',
         description: 'Text to set when the action is "value".',
       },
+      confirm: {
+        type: 'string',
+        enum: ['yes'],
+        description: 'Only for a control whose name says it destroys or sends something (删除 / 清空 / 覆盖 / 发送 / '
+          + '提交 / 支付 …). Without it such an action is refused. Do not set it unless the user asked for exactly that.',
+      },
       depth: {
         type: 'integer',
         description: 'How deep to walk when listing (default 6).',
@@ -2683,7 +2732,7 @@ export function apply(ctx, config) {
       },
       render: (_args, value) => [{ type: 'text', text: value.summary }],
     },
-    isConcurrencySafe: () => true,
+    isConcurrencySafe: () => false,
     async execute(args, exec) {
       const action = typeof args?.action === 'string' ? args.action : 'list'
       let handle = Number.isInteger(args?.window) ? args.window : undefined
@@ -2714,7 +2763,27 @@ export function apply(ctx, config) {
       const payload = { handle, path, action }
       // Refuse to fire on a path whose control is not the one the model was shown:
       // the host compares this against the live element just before it acts.
-      Object.assign(payload, uiExpectation(exec, handle, path, args?.snapshot))
+      const expectation = uiExpectation(exec, handle, path, args?.snapshot)
+      Object.assign(payload, expectation)
+      // 这条动作以前完全不过护栏、也不走 approval：`{action:"invoke", path:<Button「删除」>}`
+      // 零确认就按下去。名字先取快照里的；没有快照就地读一次（只在这种情况下多花一次树读取）。
+      const knownLabel = typeof expectation.expectName === 'string' && expectation.expectName.length > 0
+        ? `${expectation.expectType ?? '元素'}「${expectation.expectName}」`
+        : await resolveUiName(handle, path)
+      if (action !== 'focus' && args?.confirm !== 'yes') {
+        const guard = knownLabel.length > 0
+          ? DANGER_WORDS.find(word => knownLabel.toLowerCase().includes(word.toLowerCase()))
+          : undefined
+        if (guard !== undefined) {
+          throw new Error(`没执行：这一步的目标是 ${knownLabel}，名字里有「${guard}」，可能是不可逆的动作。`
+            + '确认要执行就给这一步加 confirm:"yes"；想先看清楚就先用 computer_look 读一遍树（会列出名字与路径）。')
+        }
+      }
+      await requireApproval(exec, `${TOOL_PREFIX}ui`, `对${knownLabel.length > 0 ? knownLabel : '一个控件'}执行 ${action}`, {
+        title: 'DeepSeek 想操作一个界面控件',
+        detail: `${knownLabel.length > 0 ? knownLabel : path}（窗口 ${handle}，路径 ${path}）`,
+        label: '控件操作',
+      })
       if (args?.value !== undefined) payload.value = String(args.value)
       const result = await uiAct(payload)
       const label = result.name === '' ? result.type : `${result.type}「${result.name}」`
@@ -3120,6 +3189,22 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 护栏用的名字：控件自己的名字 + 第一个有名字的祖先。
+   *
+   * Chromium 常把行内按钮的名字拼进整行的名字里，叶子本身是无名图标；只读叶子
+   * 会让「删除」这一类的名字漏过去。两处都没有名字就返回空串（护栏如实说没线索）。
+   */
+  function guardLabel(hit) {
+    const parts = []
+    const own = typeof hit?.name === 'string' ? hit.name.trim() : ''
+    if (own.length > 0) parts.push(own)
+    const ancestors = Array.isArray(hit?.ancestors) ? hit.ancestors : []
+    const named = ancestors.find(entry => typeof entry?.name === 'string' && entry.name.trim().length > 0)
+    if (named !== undefined && named.name.trim() !== own) parts.push(named.name.trim())
+    return parts.join(' ')
+  }
+
+  /**
    * `target` accepts a bare string (treated as text) or `{text, role, path, window}`.
    * A string is the common case: "click the 保存 button" without guessing a pixel.
    */
@@ -3275,6 +3360,24 @@ export function apply(ctx, config) {
       name: one.name,
       path: one.path,
       handle,
+    }
+  }
+
+  /**
+   * The window a poll should look at: the one it was told about, else the captured
+   * window, else the one in front. `wait` and `expect` share it so they cannot
+   * disagree about "which window is the subject".
+   */
+  async function watchHandle(target, exec) {
+    if (Number.isInteger(target?.handle) && target.handle > 0) return target.handle
+    const capture = captures.get(exec.agent?.id ?? '')
+    if (capture?.kind === 'window' && Number.isInteger(capture.handle)) return capture.handle
+    try {
+      const listing = await host.request('windows', {})
+      const active = (listing?.windows ?? []).find(window => window.active === true)
+      return Number.isInteger(active?.handle) ? active.handle : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -3472,8 +3575,8 @@ export function apply(ctx, config) {
       // whatever happens to be on top of it now.
       const target = zoomTarget(args, exec)
       const limited = { width: Math.min(width, settings.zoomMaxSide), height: Math.min(height, settings.zoomMaxSide) }
-      const from = toScreen(exec, x, y, space, { clamp: true })
-      const to = toScreen(exec, x + limited.width - 1, y + limited.height - 1, space, { clamp: true })
+      const from = await toScreen(exec, x, y, space, { clamp: true })
+      const to = await toScreen(exec, x + limited.width - 1, y + limited.height - 1, space, { clamp: true })
       const region = {
         x: from.screenX,
         y: from.screenY,
@@ -3632,7 +3735,8 @@ export function apply(ctx, config) {
         additionalProperties: false,
         description: 'With anchor: only look for the text inside this region. Either a screen rectangle '
           + '{x, y, width, height}, or a control description {text, role} whose rectangle bounds the search. Use it when '
-          + 'the same words appear both in the body text and in a toolbar — otherwise the body wins.',
+          + 'the same words appear in two places and you need the one inside a particular area — it narrows the '
+          + 'candidates only; the click still lands on the text centre plus dx/dy.',
         properties: {
           x: { type: 'integer', description: 'Left edge in physical screen pixels.' },
           y: { type: 'integer', description: 'Top edge in physical screen pixels.' },
@@ -3719,17 +3823,30 @@ export function apply(ctx, config) {
         input = { target: targetSpec }
       } else if (anchored) {
         const point = await resolveAnchorPoint(args, exec)
-        expected = point.rect
+        // dx/dy 已经在 resolveAnchorPoint 里加进 screenX/Y；这里必须用它们。
+        // 从文字矩形重算中心会把 dx/dy 丢掉（0.30.0 起一直如此），结果是
+        // 「点了标签、没点到标签右边那个开关」，而结果行还报文字中心。
         const centre = rectCentre(point.rect)
-        mapped = { screenX: centre.x, screenY: centre.y, mapped: true, ageMs: 0 }
-        aimed = { x: centre.x, y: centre.y }
-        where = `「${point.label}」${point.total > 1 ? ` (match ${point.match + 1}/${point.total})` : ''} = screen (${centre.x}, ${centre.y})`
+        const shifted = point.screenX !== centre.x || point.screenY !== centre.y
+        mapped = { screenX: point.screenX, screenY: point.screenY, mapped: true, ageMs: 0 }
+        aimed = { x: point.screenX, y: point.screenY }
+        // 落点被 dx/dy 移出文字矩形时，expected 不能再用文字矩形：那会让 missed
+        // 恒真，retryOnMiss 随后把这一下重试回文字中心，正好抹掉调用方要的偏移。
+        expected = shifted
+          ? { x: point.screenX, y: point.screenY, width: 1, height: 1 }
+          : point.rect
+        // 护栏看的是「这一行字」；dx/dy 挪到别处时，下面统一探测再补上落点下控件的名字。
+        expectedLabel = `「${point.label}」`
+        where = `「${point.label}」${point.total > 1 ? ` (match ${point.match + 1}/${point.total})` : ''} = screen (${point.screenX}, ${point.screenY})`
+          + (shifted ? `（文字中心 ${centre.x},${centre.y}，按 dx/dy 偏 ${point.screenX - centre.x},${point.screenY - centre.y}）` : '')
         input = { anchor: args.anchor, match: args.match }
+        if (Number.isInteger(args.dx) && args.dx !== 0) input.dx = args.dx
+        if (Number.isInteger(args.dy) && args.dy !== 0) input.dy = args.dy
       } else {
         const x = integerArg(args, 'x')
         const y = integerArg(args, 'y')
         const space = args.space === 'screen' ? 'screen' : 'image'
-        mapped = toScreen(exec, x, y, space, { strictAge: true, allowStale: args.allow_stale === true })
+        mapped = await toScreen(exec, x, y, space, { strictAge: true, allowStale: args.allow_stale === true })
         aimed = { x: mapped.screenX, y: mapped.screenY }
         where = describePoint(space, x, y, mapped)
         input = { space, x, y }
@@ -3739,40 +3856,53 @@ export function apply(ctx, config) {
         }
         // A point read off a picture is an estimate; a control's centre is not.
         // Snapping is skipped for "move": that call is meant to preview a point.
-        if (settings.clickSnap && args.button !== 'move') {
+        // 落点探测放在吸附开关外面：护栏（名字过词表）和「这一点压着什么」都靠它，
+        // 0.30.32 之前整段在 if (clickSnap) 里，关掉吸附后纯坐标点击就没有护栏了。
+        let aimedHit
+        let aimedRect
+        let aimedKind = ''
+        if (args.button !== 'move') {
           // Remember what sits under the aimed point first: that is the caller's
           // intent, and it is the only honest basis for judging a snap afterwards.
           // Taking `expected` from the snap result made the check self-confirming —
           // a click pulled onto a neighbouring button still counted as a hit.
-          let aimedHit = await probeHit(mapped.screenX, mapped.screenY)
-          let aimedRect = hitRect(aimedHit)
-          let aimedKind = String(aimedHit?.controlType ?? '')
-          aimedName = hitLabel(aimedHit)
+          aimedHit = await probeHit(mapped.screenX, mapped.screenY, true)
+          aimedRect = hitRect(aimedHit)
+          aimedKind = String(aimedHit?.controlType ?? '')
+          aimedName = guardLabel(aimedHit)
           // Chromium's hit test fails intermittently (measured ~20%, even on a warm
           // window that was idle for 5 s): one answer comes back as the window root and
           // the very next one is right. The helper now re-asks internally and reports
           // coldRetries / coldStill — only an OLDER helper leaves the retry to us.
           const captureForGuard = captures.get(exec.agent?.id ?? '')
           const shotArea = (captureForGuard?.screenWidth ?? 0) * (captureForGuard?.screenHeight ?? 0)
+          // 「字段缺席 = 老 host」这条推断不成立：新 host 在没重问时本来就不带
+          // coldRetries/coldStill。有这两个字段就只信 host，没有才轮到自己重探。
+          const helperReportsCold = aimedHit?.coldRetries !== undefined
           let coversWhole = aimedRect !== undefined && shotArea > 0
             && aimedRect.width * aimedRect.height >= shotArea * 0.9
-          if (coversWhole && aimedHit?.coldRetries === undefined) {
+          if (coversWhole && !helperReportsCold) {
             // Chromium answers the first FromPoint of a rebuild with the window root.
             // Measured recovery is on the NEXT probe (sometimes 20 ms later), so short
             // steps beat one fixed wait: same worst case, more chances to get a real hit.
             for (let attempt = 0; attempt < 3 && coversWhole; attempt += 1) {
               await new Promise(resolve => setTimeout(resolve, 60))
-              aimedHit = await probeHit(mapped.screenX, mapped.screenY)
+              aimedHit = await probeHit(mapped.screenX, mapped.screenY, true)
               aimedRect = hitRect(aimedHit)
               aimedKind = String(aimedHit?.controlType ?? '')
-              aimedName = hitLabel(aimedHit)
+              aimedName = guardLabel(aimedHit)
               coversWhole = aimedRect !== undefined && shotArea > 0
                 && aimedRect.width * aimedRect.height >= shotArea * 0.9
             }
           }
-          if (coversWhole) treeLooksCold = true
+          // 只认 host 自己回的 coldStill。没有字段（老 host）时才用「命中矩形比截图还大」
+          // 这个本地判断兜底——截图面积和顶层窗口可见面积本来就不是一回事，zoom 或裁剪
+          // 图之后它会误报「树没建好」。
+          if (aimedHit?.coldStill === true) treeLooksCold = true
+          else if (coversWhole && !helperReportsCold) treeLooksCold = true
           const aimedIsControl = aimedRect !== undefined && !coversWhole
             && !['Window', 'Pane', 'Document', 'Group', 'Custom'].includes(aimedKind)
+          if (settings.clickSnap) {
           let snap = await snapPoint(mapped.screenX, mapped.screenY)
           // Defensive only: `snapPoint` already declines to move a point that sits on a
           // real element (it would walk the click off what the caller aimed at). This
@@ -3807,18 +3937,36 @@ export function apply(ctx, config) {
               snappedNote += `\n⚠ 吸附目标和瞄准点下的不是同一个元素：瞄准点下是 ${hitLabel(aimedHit)}——若这不是你要的，改用 target 或 anchor 按名字点。`
             }
           }
+          }
         }
       }
       // 危险动作要第二个来源的确认：名字里带"删除/覆盖/发送"这一类词时，没 confirm 就不点。
       // 只用在 click 上（键盘不动），名单短，宁可漏不可滥——一直弹的护栏会被第一个遇到它的人关掉。
       if (args.button !== 'move' && args.confirm !== 'yes') {
-        const guardText = expectedLabel.length > 0 ? expectedLabel : aimedName
+        // 两个来源都要看：调用方指的那一行（target / anchor 的名字），以及落点下
+        // 真被按到的控件名——anchor 的 dx/dy 完全可能正好挪到一个「删除」按钮上。
+        const guardText = [expectedLabel, aimedName].filter(text => text.length > 0).join(' ')
         const guard = guardText.length > 0
           ? DANGER_WORDS.find(word => guardText.toLowerCase().includes(word.toLowerCase()))
           : undefined
         if (guard !== undefined) {
           throw new Error(`没点：这一步的目标是 ${guardText}，名字里有「${guard}」，可能是不可逆的动作。`
             + '确认要执行就给这一步加 confirm:"yes"；想先看清楚就加 button:"move"（只移指针、回报命中，不按下）。')
+        }
+      }
+      // A9｜目标被别的东西盖住时，target/anchor 照样按矩形中心点下去——「落点在目标里」
+      // 对它们恒真，护栏查的也是目标的名字，不是真被按到的那个。真按之前看一眼这一点
+      // 上压着什么：命中另一个可交互控件、且和目标的矩形完全不相交，就是被盖住了。
+      if (args.button !== 'move' && expected !== undefined && expected.width > 1 && expected.height > 1
+        && aimedHit !== undefined && aimedRect !== undefined && !treeLooksCold
+        && CONTROL_HIT_TYPES.has(aimedKind)) {
+        const overlaps = aimedRect.x < expected.x + expected.width && aimedRect.x + aimedRect.width > expected.x
+          && aimedRect.y < expected.y + expected.height && aimedRect.y + aimedRect.height > expected.y
+        if (!overlaps) {
+          throw new Error(`没点：目标是 ${expectedLabel.length > 0 ? expectedLabel : '这一块'}`
+            + `（${expected.x},${expected.y} ${expected.width}×${expected.height}），但这一点上压着 ${hitLabel(aimedHit)}，`
+            + '它不在目标矩形里——目标被盖住、或者已经被滚出可视区。先截一张图看清楚；'
+            + '要点的东西真不在原位的话，先把它滚回可见位置再点。')
         }
       }
       if (args.button === 'move') {
@@ -3970,8 +4118,12 @@ export function apply(ctx, config) {
       const toX = integerArg(args, 'to_x')
       const toY = integerArg(args, 'to_y')
       const space = args.space === 'screen' ? 'screen' : 'image'
-      const from = toScreen(exec, fromX, fromY, space, { strictAge: true, allowStale: args.allow_stale === true })
-      const to = toScreen(exec, toX, toY, space, { strictAge: true, allowStale: args.allow_stale === true })
+      const from = await toScreen(exec, fromX, fromY, space, { strictAge: true, allowStale: args.allow_stale === true })
+      const to = await toScreen(exec, toX, toY, space, { strictAge: true, allowStale: args.allow_stale === true })
+      // allow_stale 不等于"闭眼拖"：起点那块像素变了就拒（和 click 同一条规矩）。
+      if (args.allow_stale === true && from.ageMs > settings.coordinateTtlMs) {
+        await verifyStalePoint(exec, from.screenX, from.screenY)
+      }
       const button = ['left', 'right', 'middle'].includes(args.button) ? args.button : 'left'
       await previewPoint(from.screenX, from.screenY)
       const panel = panelToAvoid(exec)
@@ -4022,7 +4174,11 @@ export function apply(ctx, config) {
         amount: Number.isInteger(args.amount) ? Math.min(Math.max(args.amount, 1), 30) : 3,
       }
       if (Number.isInteger(args.x) && Number.isInteger(args.y)) {
-        const mapped = toScreen(exec, args.x, args.y, args.space === 'screen' ? 'screen' : 'image', { strictAge: true, allowStale: args.allow_stale === true })
+        const mapped = await toScreen(exec, args.x, args.y, args.space === 'screen' ? 'screen' : 'image', { strictAge: true, allowStale: args.allow_stale === true })
+        // 滚轮的落点同样要核对：界面变了就滚到了别处，'滚一下看看'会变成滚错面板。
+        if (args.allow_stale === true && mapped.ageMs > settings.coordinateTtlMs) {
+          await verifyStalePoint(exec, mapped.screenX, mapped.screenY)
+        }
         payload.x = mapped.screenX
         payload.y = mapped.screenY
       }
@@ -4179,56 +4335,80 @@ export function apply(ctx, config) {
     const wanted = typeof step.text === 'string' ? step.text.trim() : ''
     if (wanted.length === 0) throw new Error('expect 需要一个 text（要等的文字）。什么都没执行。')
     const wantAbsent = step.state === 'absent'
+    const role = typeof step.role === 'string' ? step.role.trim() : ''
     const budget = Number.isInteger(step.timeoutMs) ? step.timeoutMs : 3000
     const target = zoomTarget(step, exec)
     const scope = target.handle === undefined ? {} : { handle: target.handle }
+    const handle = await watchHandle(target, exec)
+    const needle = wanted.toLowerCase()
     const started = Date.now()
     let probes = 0
     let lastSeen = ''
     for (;;) {
       probes += 1
-      let present = false
-      let saw = ''
-      try {
-        const found = await resolveTarget({
-          text: wanted,
-          ...typeof step.role === 'string' && step.role.length > 0 ? { role: step.role } : {},
-          ...target.handle === undefined ? {} : { window: target.handle },
-        }, exec)
-        present = true
-        saw = `${found.type}「${found.name}」`
-      } catch (error) {
-        lastSeen = error?.message ?? ''
+      // 一次 find 拿「命中几行」，而不是 resolveTarget：后者在命中 2 个时会抛错，
+      // 可「有 2 个」恰恰是「它确实在」的最强证据。按抛错处理会让 absent 在第一轮
+      // 就回「确认不在」，也让 present 明明有答案却去走 OCR。
+      let rows = []
+      let scanned = 0
+      let treeFault = ''
+      if (Number.isInteger(handle)) {
+        try {
+          const found = await findControlsByName(handle, needle, role, false)
+          scanned = found.scanned
+          rows = found.rows.filter(row => row.offscreen !== true)
+        } catch (error) {
+          treeFault = error?.message ?? ''
+        }
+      } else {
+        treeFault = '没有可看的窗口：先截一张目标窗口的图，或给这一步一个 window'
       }
-      // OCR every other round: a find is ~60 ms, an OCR is ~100-300 ms, and the
-      // text we are waiting for usually stays there once it appears.
-      if (!present && probes % 2 === 1) {
+      const saw = rows.length > 0 ? `${rows[0].type}「${rows[0].name}」` : ''
+      if (!wantAbsent) {
+        if (rows.length > 0) {
+          const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+          return `等到了 ${saw}（${elapsed} s，${probes} 轮）`
+        }
+        // OCR 只补「在」，而且只在没给 role 时用：OCR 不认角色，给了 role 还让它
+        // 兜底，等于把 role 这个条件整个丢掉。
+        if (role.length === 0 && probes % 2 === 1) {
+          try {
+            const read = await readScreenText(scope)
+            const lines = Array.isArray(read.lines) ? read.lines : []
+            const hit = lines.find((line) => String(line.text ?? '').toLowerCase().includes(needle))
+            if (hit !== undefined) {
+              const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+              return `等到了 文字「${String(hit.text).slice(0, 40)}」（${elapsed} s，${probes} 轮）`
+            }
+            if (lines.length > 0 && lastSeen === '') {
+              lastSeen = `OCR 读到 ${lines.length} 行，前几行：`
+                + lines.slice(0, 5).map((line) => `「${String(line.text ?? '').slice(0, 30)}」`).join(' ')
+            }
+          } catch { /* 这一轮没读到不算失败，下一轮再来 */ }
+        }
+      } else if (rows.length === 0 && scanned > 0 && treeFault === '') {
+        // 「不在」要三个证据同时成立：树扫到了东西且没命中、OCR 读成功且没这段字。
+        // 少一条都只是「这一轮没看见」——那不是「它不在」。
         try {
           const read = await readScreenText(scope)
           const lines = Array.isArray(read.lines) ? read.lines : []
-          const needle = wanted.toLowerCase()
-          const hit = lines.find((line) => String(line.text ?? '').toLowerCase().includes(needle))
-          if (hit !== undefined) {
-            present = true
-            saw = `文字「${String(hit.text).slice(0, 40)}」`
-          } else if (lines.length > 0 && lastSeen === '') {
-            lastSeen = `OCR 读到 ${lines.length} 行，前几行：`
-              + lines.slice(0, 5).map((line) => `「${String(line.text ?? '').slice(0, 30)}」`).join(' ')
+          const hit = lines.some((line) => String(line.text ?? '').toLowerCase().includes(needle))
+          if (!hit) {
+            const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+            return `确认「${wanted}」不在（${elapsed} s，${probes} 轮；树扫了 ${scanned} 个元素、OCR 读了 ${lines.length} 行都没有）`
           }
-        } catch { /* OCR 失败就当这一轮没看到，不算失败 */ }
-      }
-      if (present !== wantAbsent) {
-        const elapsed = ((Date.now() - started) / 1000).toFixed(1)
-        return wantAbsent
-          ? `确认「${wanted}」不在（${elapsed} s，${probes} 轮）`
-          : `等到了 ${saw === '' ? `「${wanted}」` : saw}（${elapsed} s，${probes} 轮）`
+        } catch { /* OCR 这一轮失败：不确认，继续等 */ }
       }
       if (Date.now() - started >= budget) {
         const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+        const evidence = [
+          treeFault.length > 0 ? `树没读成：${treeFault}` : `树扫了 ${scanned} 个元素、命中 ${rows.length} 行`,
+          lastSeen,
+        ].filter(part => part.length > 0).join('；')
         throw new Error(
           `expect 超时：${wantAbsent ? `「${wanted}」一直没有消失` : `没看到「${wanted}」`}`
           + `（预算 ${budget} ms，实际 ${elapsed} s，探了 ${probes} 轮）。后续步骤没有执行。`
-          + (lastSeen === '' ? '' : `最后一轮看到的：${lastSeen.slice(0, 400)}`),
+          + (evidence.length === 0 ? '' : `\n最后一轮看到的：${evidence.slice(0, 400)}`),
         )
       }
       await new Promise((resolve) => { setTimeout(resolve, 200) })
@@ -4282,11 +4462,18 @@ export function apply(ctx, config) {
                 role: { type: 'string' },
                 path: { type: 'string' },
                 window: { type: 'integer' },
+                exact: { type: 'boolean', description: 'Match the whole control name instead of a substring.' },
               },
             },
             allow_stale: {
               type: 'boolean',
               description: 'Accept a screenshot older than the coordinate time limit; only when the target provably did not move.',
+            },
+            confirm: {
+              type: 'string',
+              enum: ['yes'],
+              description: 'Same as computer_click: required only when this step\'s target name says it destroys or sends '
+                + 'something (删除 / 清空 / 覆盖 / 发送 / 提交 …). Without it that click is refused.',
             },
             dx: { type: 'integer' },
             dy: { type: 'integer' },
@@ -4376,7 +4563,21 @@ export function apply(ctx, config) {
           throw new Error(`expect 的 state 只能是 present 或 absent（这次 ${step.state}）——什么都没执行。`)
         }
       }
-      const planned = steps.slice(0, settings.sequenceMaxSteps)
+      if (steps.length > settings.sequenceMaxSteps) {
+        // 以前是静默 slice 掉多余步骤，结果头还写 "Ran 24 of 24"：调用方以为全跑了。
+        throw new Error(`一条 sequence 最多 ${settings.sequenceMaxSteps} 步，这次 ${steps.length} 步——什么都没执行。`
+          + '拆成两条调用，或把能合并的步骤合起来。')
+      }
+      const planned = steps
+      // 以前每一步都直接调动作实现，跳过了 actionTool.execute 里的 requireApproval：
+      // 把 approval 设成 once-per-session / every-action 的用户，一条 24 步的批量
+      // 零询问就跑完了。现在在开头按整张清单问一次（never 策略仍然不问）。
+      await requireApproval(exec, `${TOOL_PREFIX}sequence`, `一次执行 ${planned.length} 步界面操作`, {
+        title: `DeepSeek 想一次执行 ${planned.length} 步操作`,
+        detail: planned.slice(0, 8).map((step, index) => `${index + 1}. ${stepLabel(step)}`).join('\n')
+          + (planned.length > 8 ? `\n… 还有 ${planned.length - 8} 步` : ''),
+        label: '批量操作',
+      })
       await beginPresence(exec, `正在批量执行 ${planned.length} 步…`)
       await alignWindowTarget(exec)
       const done = []
@@ -4415,12 +4616,12 @@ export function apply(ctx, config) {
             + `${done.length} earlier step${done.length === 1 ? '' : 's'} went through.`
           : `Stopped at step ${failedStep}/${planned.length}: ${failure?.message ?? 'unknown error'}. `
           + `${done.length} earlier step${done.length === 1 ? '' : 's'} went through.`
-      if (failure === undefined) consecutiveFailures = 0
+      if (failure === undefined) setFailures(exec, 0)
       else if (pausedStep) {
         setStatus(`批量停在第 ${failedStep} 步：已暂停`)
         presence.action('user', `批量停在第 ${failedStep} 步：主人暂停了电脑控制`)
       } else {
-        consecutiveFailures += 1
+        setFailures(exec, failuresOf(exec) + 1)
         setStatus(`批量中断于第 ${failedStep} 步：${failure?.message ?? '未知错误'}`)
         presence.action('error', `批量中断于第 ${failedStep} 步：${failure?.message ?? '未知错误'}`)
       }
