@@ -413,6 +413,50 @@ public static class DshPatch
         }
         return new int[] { changed, maxDelta };
     }
+
+    // The same compare, but it also says where the change is:
+    // { changed, minX, minY, maxX, maxY }. A capture uses it to hand back only the part
+    // of the frame that actually moved, instead of the whole picture again.
+    // `border` skips a ring of pixels around the frame: a whole-screen capture includes
+    // this plugin's own edge glow, which animates, and one sweeping band along the edge
+    // would otherwise stretch the box across the whole picture.
+    public static int[] Box(byte[] a, int strideA, byte[] b, int strideB, int width, int height, int threshold, int border)
+    {
+        int changed = 0;
+        int minX = int.MaxValue;
+        int minY = int.MaxValue;
+        int maxX = -1;
+        int maxY = -1;
+        int left = border < 0 ? 0 : border;
+        int top = border < 0 ? 0 : border;
+        int right = width - (border < 0 ? 0 : border);
+        int bottom = height - (border < 0 ? 0 : border);
+        for (int y = top; y < bottom; y++)
+        {
+            int rowA = y * strideA;
+            int rowB = y * strideB;
+            for (int x = left; x < right; x++)
+            {
+                int ia = rowA + x * 4;
+                int ib = rowB + x * 4;
+                int d = Math.Abs(a[ia] - b[ib]);
+                int d1 = Math.Abs(a[ia + 1] - b[ib + 1]);
+                int d2 = Math.Abs(a[ia + 2] - b[ib + 2]);
+                if (d1 > d) d = d1;
+                if (d2 > d) d = d2;
+                if (d > threshold)
+                {
+                    changed++;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        if (maxX < 0) return new int[] { 0, 0, 0, 0, 0 };
+        return new int[] { changed, minX, minY, maxX, maxY };
+    }
 }
 '@
 
@@ -1099,6 +1143,56 @@ function Invoke-OcrShot($argsIn) {
     }
 }
 
+# 只回「变了的那一块」：和上一次同一目标的缓存位图逐像素比，变化面积够小就把变化框
+# （外扩 $pad 像素）裁出来当回图，并带上它在整帧里的原点。
+#   -> $null 表示照旧回整帧（像素全同也走这条，交给 index.js 的 dedupe 分支）。
+# 逐像素比在 C# 里做：同样一帧 PowerShell 循环实测 2.9 秒，C# 十几毫秒。
+function Get-ChangedCrop($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [string]$kind, [long]$handle, [int]$border, $argsIn) {
+    if ($null -eq $argsIn -or $argsIn.cropChanged -ne $true) { return $null }
+    $cache = $script:captureCache
+    if ($null -eq $cache) { return $null }
+    if ($cache.kind -ne $kind) { return $null }
+    if ($cache.handle -ne $handle) { return $null }
+    if ($cache.width -ne $width -or $cache.height -ne $height) { return $null }
+    if ($cache.x -ne $x -or $cache.y -ne $y) { return $null }
+
+    $maxArea = 0.35
+    if ($null -ne $argsIn.cropMaxArea) { $maxArea = [double]$argsIn.cropMaxArea }
+    $pad = 24
+    if ($null -ne $argsIn.cropPad) { $pad = [int]$argsIn.cropPad }
+
+    $now = Get-BitmapBytes $bitmap (New-Object System.Drawing.Rectangle 0, 0, $width, $height)
+    $was = Get-BitmapBytes $cache.bitmap (New-Object System.Drawing.Rectangle 0, 0, $cache.width, $cache.height)
+    $stat = [DshPatch]::Box($was.bytes, $was.stride, $now.bytes, $now.stride, $width, $height, 24, $border)
+    $changed = [int]$stat[0]
+    if ($changed -le 0) { return $null }
+
+    $left = [Math]::Max(0, ([int]$stat[1]) - $pad)
+    $top = [Math]::Max(0, ([int]$stat[2]) - $pad)
+    $right = [Math]::Min($width - 1, ([int]$stat[3]) + $pad)
+    $bottom = [Math]::Min($height - 1, ([int]$stat[4]) + $pad)
+    $cropWidth = $right - $left + 1
+    $cropHeight = $bottom - $top + 1
+    $frameArea = [double]$width * [double]$height
+    # 变化框本身也要够小，否则裁出来和整帧差不多，白折腾还多一次换算。
+    if (([double]$cropWidth * [double]$cropHeight) -gt ($frameArea * $maxArea)) { return $null }
+
+    return [ordered]@{
+        x            = $x + $left
+        y            = $y + $top
+        width        = $cropWidth
+        height       = $cropHeight
+        localX       = $left
+        localY       = $top
+        frameX       = $x
+        frameY       = $y
+        frameWidth   = $width
+        frameHeight  = $height
+        changed      = $changed
+        changedRatio = [Math]::Round(([double]$changed) / $frameArea, 4)
+    }
+}
+
 function Invoke-Screenshot($argsIn) {
     $monitor = 1
     if ($null -ne $argsIn.monitor) { $monitor = [int]$argsIn.monitor }
@@ -1146,6 +1240,9 @@ function Invoke-Screenshot($argsIn) {
         }
     }
 
+    # 变化框必须在 Set-CaptureCache 之前算：它会把上一张缓存位图 Dispose 掉。
+    $changeCrop = Get-ChangedCrop $bitmap $bounds.X $bounds.Y $bounds.Width $bounds.Height 'screen' 0 64 $argsIn
+
     # 下采样之前留一份全分辨率给 patchdiff（涂平之后，浮层两边都一样是平的）。
     $captureId = Set-CaptureCache $bitmap $bounds.X $bounds.Y $bounds.Width $bounds.Height 'screen' 0 $false $maskList
 
@@ -1154,7 +1251,16 @@ function Invoke-Screenshot($argsIn) {
     $imageWidth = [int][Math]::Round($bounds.Width * $scale)
     $imageHeight = [int][Math]::Round($bounds.Height * $scale)
 
-    if ($imageWidth -ne $bounds.Width -or $imageHeight -ne $bounds.Height) {
+    if ($null -ne $changeCrop) {
+        # 裁出来的是 1:1 的屏幕像素：模型把量到的点加上原点就能用，不必再乘缩放。
+        # 只有一条换算，才不会在"局部图 + 缩放"两层之间点偏。
+        $cropRect = New-Object System.Drawing.Rectangle ([int]$changeCrop.localX), ([int]$changeCrop.localY), ([int]$changeCrop.width), ([int]$changeCrop.height)
+        $cropped = $bitmap.Clone($cropRect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bitmap.Dispose()
+        $bitmap = $cropped
+        $imageWidth = [int]$changeCrop.width
+        $imageHeight = [int]$changeCrop.height
+    } elseif ($imageWidth -ne $bounds.Width -or $imageHeight -ne $bounds.Height) {
         $resized = New-Object System.Drawing.Bitmap $imageWidth, $imageHeight
         $resizeGraphics = [System.Drawing.Graphics]::FromImage($resized)
         try {
@@ -1178,7 +1284,7 @@ function Invoke-Screenshot($argsIn) {
     $cursorY = [DshWin]::CursorY()
     $foreground = [DshWin]::Foreground()
 
-    return [ordered]@{
+    $result = [ordered]@{
         path = [string]$argsIn.outPath
         captureId = $captureId
         monitor = $monitor
@@ -1197,6 +1303,8 @@ function Invoke-Screenshot($argsIn) {
         }
         capturedAt = [DateTime]::UtcNow.ToString('o')
     }
+    if ($null -ne $changeCrop) { $result.crop = $changeCrop }
+    return $result
 }
 
 function Invoke-Click($argsIn) {
@@ -1413,13 +1521,24 @@ function Invoke-WindowShot($argsIn) {
         }
     }
 
+    # 变化框先算：Set-CaptureCache 之后上一张位图就没了。
+    $changeCrop = Get-ChangedCrop $bitmap $windowX $windowY $width $height 'window' $handle 0 $argsIn
+
     $captureId = Set-CaptureCache $bitmap $windowX $windowY $width $height 'window' $handle ([bool]$printOk) @()
 
     $scale = 1.0
     if ($maxWidth -gt 0 -and $width -gt $maxWidth) { $scale = $maxWidth / $width }
     $imageWidth = [int][Math]::Round($width * $scale)
     $imageHeight = [int][Math]::Round($height * $scale)
-    if ($imageWidth -ne $width -or $imageHeight -ne $height) {
+    if ($null -ne $changeCrop) {
+        # 1:1 的窗口像素：点图上量的坐标 + 原点即可，不需要再乘缩放。
+        $cropRect = New-Object System.Drawing.Rectangle ([int]$changeCrop.localX), ([int]$changeCrop.localY), ([int]$changeCrop.width), ([int]$changeCrop.height)
+        $cropped = $bitmap.Clone($cropRect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bitmap.Dispose()
+        $bitmap = $cropped
+        $imageWidth = [int]$changeCrop.width
+        $imageHeight = [int]$changeCrop.height
+    } elseif ($imageWidth -ne $width -or $imageHeight -ne $height) {
         $resized = New-Object System.Drawing.Bitmap $imageWidth, $imageHeight
         $resizeGraphics = [System.Drawing.Graphics]::FromImage($resized)
         try {
@@ -1438,7 +1557,7 @@ function Invoke-WindowShot($argsIn) {
     $bitmap.Save([string]$argsIn.outPath, [System.Drawing.Imaging.ImageFormat]::Png)
     $bitmap.Dispose()
 
-    return [ordered]@{
+    $result = [ordered]@{
         path        = [string]$argsIn.outPath
         captureId   = $captureId
         handle      = $handle
@@ -1453,6 +1572,8 @@ function Invoke-WindowShot($argsIn) {
         printed     = [bool]$printOk
         capturedAt  = [DateTime]::UtcNow.ToString('o')
     }
+    if ($null -ne $changeCrop) { $result.crop = $changeCrop }
+    return $result
 }
 function Invoke-Focus($argsIn) {
     $handle = [long]$argsIn.handle

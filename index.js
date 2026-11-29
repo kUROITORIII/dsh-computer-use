@@ -93,7 +93,7 @@ const KNOWN_SETTINGS = new Set([
   'approval', 'maxImageWidth', 'helperTimeoutMs', 'defaultMonitor', 'accent', 'mirror',
   'noticeSeconds', 'activateBeforeActing', 'stepTimeoutMs', 'retryOnce', 'failureLimit',
   'dockWindow', 'windowMode', 'dockWidth', 'dockHeight', 'dockMargin', 'clickPreview', 'previewMs',
-  'settleMs', 'dedupeShots', 'stepPauseMs', 'sequenceMaxSteps', 'uiaMinControls',
+  'settleMs', 'dedupeShots', 'changeRect', 'stepPauseMs', 'sequenceMaxSteps', 'uiaMinControls',
   'coordinateTtlMs', 'hotkey', 'hotkeyMode', 'dockHotkey', 'hotkeyPrompt',
   'clickSnap', 'snapRadius', 'verifyClick', 'retryOnMiss',
   'shotDir', 'keepShots', 'previewCorner', 'previewFollow', 'pillCorner',
@@ -283,6 +283,7 @@ export const Config = z.object({
   mirror: boolField(true, '把会话内容镜像到卡片上'),
   maxImageWidth: numberField(1596, '截图下采样宽度；1596 正好贴模型 patch 网格，改大只会更贵'),
   dedupeShots: boolField(true, '画面没变时不给新图、只回一行字'),
+  changeRect: boolField(true, '同一目标再次截图时只回变化的那块（带原点，坐标仍按整帧算）'),
   settleMs: numberField(180, '动作后等多久再截图（等界面重绘）'),
   coordinateTtlMs: numberField(15_000, '截图坐标多旧就作废（点击/拖动前）；旧图会被拒绝，除非显式允许'),
   clickSnap: boolField(true, '点击前把坐标吸附到附近控件的正中心'),
@@ -352,6 +353,7 @@ function resolveSettings(config) {
     settleMs: Number.isInteger(raw.settleMs) ? Math.min(Math.max(raw.settleMs, 0), 2000) : 180,
     // Identical pixels are answered with text instead of a second image.
     dedupeShots: raw.dedupeShots !== false,
+    changeRect: raw.changeRect !== false,
     // A batch runs planned steps back to back; the pause lets the UI keep up.
     stepPauseMs: Number.isInteger(raw.stepPauseMs) ? Math.min(Math.max(raw.stepPauseMs, 0), 800) : 80,
     sequenceMaxSteps: Number.isInteger(raw.sequenceMaxSteps) ? Math.min(Math.max(raw.sequenceMaxSteps, 1), 60) : 24,
@@ -2024,6 +2026,9 @@ export function apply(ctx, config) {
         height: lastPreviewRect.height + 8,
       })
     }
+    // 同一目标再次截图时，让 host 只回变了的那一块（1:1，带原点）。
+    // 关掉它就是老行为：整帧重发。
+    const changeRect = settings.changeRect === true
     try {
       if (region !== undefined) {
         captured = await host.request('zoomshot', {
@@ -2037,9 +2042,9 @@ export function apply(ctx, config) {
           ...masks.length === 0 ? {} : { masks },
         })
       } else if (windowHandle === undefined) {
-        captured = await host.request('screenshot', { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks } })
+        captured = await host.request('screenshot', { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks }, ...changeRect ? { cropChanged: true } : {} })
       } else {
-        captured = await host.request('windowshot', { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth })
+        captured = await host.request('windowshot', { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true } : {} })
       }
       bytes = await readFile(file)
     } finally {
@@ -2052,10 +2057,20 @@ export function apply(ctx, config) {
     // A region capture reports its own rectangle, so both shapes of response are
     // read from the one field that is always the region when one was asked for.
     const direct = isWindow || isRegion
-    const screenWidth = direct ? captured.width : captured.screenWidth
-    const screenHeight = direct ? captured.height : captured.screenHeight
-    const screenX = direct ? captured.x : captured.screenX
-    const screenY = direct ? captured.y : captured.screenY
+    // 裁剪图：host 回的是整帧里的一块，1:1 像素。坐标空间跟着改成这一块，
+    // 但对外仍是屏幕物理像素（mapping 那句会写"加原点"），所以不会出现
+    // "局部图 + 缩放"两层换算——那是点偏的来源。
+    const crop = captured.crop !== null && typeof captured.crop === 'object' ? captured.crop : undefined
+    let screenWidth = direct ? captured.width : captured.screenWidth
+    let screenHeight = direct ? captured.height : captured.screenHeight
+    let screenX = direct ? captured.x : captured.screenX
+    let screenY = direct ? captured.y : captured.screenY
+    if (crop !== undefined) {
+      screenX = crop.x
+      screenY = crop.y
+      screenWidth = crop.width
+      screenHeight = crop.height
+    }
     const agentKey = exec.agent?.id ?? ''
     // A zoom dedupes against the same rectangle only: a region that happens to
     // match the last full-screen capture would otherwise be reported as "no
@@ -2095,15 +2110,36 @@ export function apply(ctx, config) {
       ...isWindow
         ? { handle: windowHandle, title: captured.title ?? '', process: captured.process ?? '' }
         : {},
+      // 这张图是整帧里的一块时，把它的位置和整帧一起记下来，后面的摘要和
+      // 「没有变化」那句话才不会把局部说成整帧。
+      ...crop === undefined
+        ? {}
+        : {
+            crop: {
+              x: crop.x,
+              y: crop.y,
+              width: crop.width,
+              height: crop.height,
+              frameX: crop.frameX,
+              frameY: crop.frameY,
+              frameWidth: crop.frameWidth,
+              frameHeight: crop.frameHeight,
+            },
+          },
     }
     const ratio = captured.imageWidth / screenWidth
     // Print the factor the mapping actually uses. "downscaled to 62%" is rounded, and
     // 1.5% of a 900 px picture is 13 px — enough to land on the neighbouring row.
     const factor = ratio === 1 ? '' : `, image→screen ×${(1 / ratio).toFixed(4)}`
     const scale = ratio === 1 ? 'unscaled' : `downscaled to ${Math.round(ratio * 100)}%${factor}`
-    const mapping = `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
-      + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
-      + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
+    const mapping = crop !== undefined
+      ? `This image is only the part that changed, at 1:1 with the screen: it covers screen `
+        + `(${crop.x},${crop.y}) to (${crop.x + crop.width - 1},${crop.y + crop.height - 1}). `
+        + `computer_click, computer_drag and computer_scroll take physical screen pixels, so add `
+        + `(${crop.x},${crop.y}) to any point you measure in this image.`
+      : `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
+        + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
+        + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
     // Dedupe is only safe when the picture the model already holds is the SAME target
     // as this one. It used to compare "agent + target + region" for the hash but then
     // hand back whatever this agent captured last: zoom A -> full screen -> zoom A
@@ -2145,11 +2181,16 @@ export function apply(ctx, config) {
     captures.set(agentKey, record)
     if (isWindow) startTargetTracking(record)
     else stopTargetTracking()
-    const geometry = isRegion
-      ? `Zoomed ${isWindow ? `window "${record.title}"` : `monitor ${captured.monitor ?? monitor}`} at ${screenX},${screenY} ${screenWidth}x${screenHeight} screen px; image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
-      : isWindow
-        ? `Captured window "${record.title}"${record.process === '' ? '' : ` (${record.process})`} at ${screenX},${screenY} ${screenWidth}x${screenHeight}; image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
-        : `Captured monitor ${captured.monitor ?? monitor}: ${screenWidth}x${screenHeight} px screen, image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
+    const geometry = crop !== undefined
+      ? `Changed part of ${isWindow ? `window "${record.title}"` : `monitor ${captured.monitor ?? monitor}`}: `
+        + `screen ${screenX},${screenY} ${screenWidth}x${screenHeight} at 1:1, inside a `
+        + `${crop.frameWidth}x${crop.frameHeight} frame at ${crop.frameX},${crop.frameY}; `
+        + `${(crop.changedRatio * 100).toFixed(1)}% of that frame changed in ${crop.changed} pixels.`
+      : isRegion
+        ? `Zoomed ${isWindow ? `window "${record.title}"` : `monitor ${captured.monitor ?? monitor}`} at ${screenX},${screenY} ${screenWidth}x${screenHeight} screen px; image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
+        : isWindow
+          ? `Captured window "${record.title}"${record.process === '' ? '' : ` (${record.process})`} at ${screenX},${screenY} ${screenWidth}x${screenHeight}; image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
+          : `Captured monitor ${captured.monitor ?? monitor}: ${screenWidth}x${screenHeight} px screen, image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
     const maskNote = windowHandle === undefined && masks.length > 0
       ? '（画面里的灰色块是本插件自己的停靠面板或截图预览，截图前抹平了；要看那块内容就用 computer_screenshot 的 window 参数单独截它。）'
       : ''

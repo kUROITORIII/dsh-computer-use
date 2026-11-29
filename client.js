@@ -293,6 +293,7 @@ window.__ModuleLoader__.load({
         group('成本', '截图是这里最贵的东西：一图约 1.8k token，文字清单约 0.5k。', [
           h(NumberRow, { key: 'maxImageWidth', name: 'maxImageWidth', label: '截图下采样宽度', hint: '1596 正好贴模型 patch 网格，改大只会更贵', value: values.maxImageWidth, disabled, onWrite: write }),
           h(ToggleRow, { key: 'dedupeShots', name: 'dedupeShots', label: '画面没变就不给新图', value: values.dedupeShots, disabled, onWrite: write }),
+          h(ToggleRow, { key: 'changeRect', name: 'changeRect', label: '只回变化的那块', hint: '同一目标再次截图、变化面积小时只回变化矩形（1:1，带原点；坐标仍按整屏算）', value: values.changeRect, disabled, onWrite: write }),
           h(NumberRow, { key: 'settleMs', name: 'settleMs', label: '动作后等多久再截图', hint: '毫秒；调小会拍到旧画面', value: values.settleMs, disabled, onWrite: write }),
           h(NumberRow, { key: 'coordinateTtlMs', name: 'coordinateTtlMs', label: '截图坐标多旧就提示过期', hint: '毫秒', value: values.coordinateTtlMs, disabled, onWrite: write }),
           h(NumberRow, { key: 'ocrMaxLines', name: 'ocrMaxLines', label: '一次 OCR 最多列几行', value: values.ocrMaxLines, disabled, onWrite: write }),
