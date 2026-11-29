@@ -46,7 +46,7 @@ DSH 里端到端也是同一组数：整帧 1596×931 → 悬停后回 `1276×70
 | `computer_key` | 按一个键或组合键 | `spec`（`ctrl+shift+s`、`enter`、`f5`）、`repeat`(1–20) | 快捷键优先于点菜单 |
 | `computer_ui` | 按控件路径操作：`list/invoke/select/toggle/expand/focus/value/click` | `action`、`path`、`window`、`snapshot`、`value`、`depth`、`limit` | 传 `snapshot` 时路径过期会 **STALE_REF** 拒绝，而不是点到替身控件上 |
 | `computer_focus_window` | 把某个窗口提到前台 | `handle` | 输入前常用 |
-| `computer_sequence` | 一次执行最多 24 个已想好的步骤，最后只拍一张图 | `steps[{action: click/drag/scroll/type/key/focus/wait, …}]`、`capture`、`window` | 中途失败就停在失败步并说明是哪一步；比逐步调用省掉十几次截图。**每个 click/drag 步骤各自带自己那一行 `命中：…`**（一步一行，不合并） |
+| `computer_sequence` | 一次执行最多 24 个已想好的步骤，最后只拍一张图 | `steps[{action: click/drag/scroll/type/key/focus/wait/expect, …}]`、`capture`、`window` | 中途失败就停在失败步并说明是哪一步；比逐步调用省掉十几次截图。**`expect` 是条件等待**（见下）：`{action:"expect", text, role?, timeoutMs?, state?}`，等文字出现/消失，≤5 s、每条 ≤3 个、含它时整条 ≤8 步，超时即停；**每个 click/drag 步骤各自带自己那一行 `命中：…`**（一步一行，不合并） |
 
 ### 「落点 / 命中」那两行（0.28.0 起）
 
@@ -70,6 +70,29 @@ Clicked left at target Button「保存」 = screen (268, 211).
 - **`snapshot` 过期**会 `STALE_REF` 拒绝，而不是落到接替它的控件上。
 - **命中失手是间歇性的**：热起来以后空闲 5 秒也会失手（实测 10 轮 2 轮）。宿主在命中矩形 ≥ 所在窗口可见面积 90% 时 20 ms 内重问，最多 2 次；只有真重问过才带 `coldRetries`（重问次数）/ `coldStill`（问完仍是整窗容器）。`coldStill:true` 时结果会明说「没做落点核对」，这时候别把结果当已核对。
 - **截图可能漏掉硬件加速或提权窗口**（游戏、部分播放器）：点不到时先重看一眼再重试，不要连点。
+
+### 条件等待 `expect`（0.30.32 起）
+
+「点开菜单 → 等它出来 → 点其中一项」以前只能拆两次调用（每次带一张图），「等」还只能盲等毫秒。现在一个 `expect` 步骤就够：
+
+```
+{action:"expect", text:"保存", role?, timeoutMs?:3000, state?:"present"|"absent", window?}
+```
+
+- **先树后字**：先问控件树（`find`），没命中再用 OCR 按行找。只信树不行——DSH 窗口的树会薄到只回 197 个元素、漏掉侧栏，纯树版本会一直超时。
+- **上限**：单个 `expect` ≤5000 ms（默认 3000）；一条 sequence ≤3 个 `expect`；含 `expect` 的 sequence ≤8 步。三种超限**在执行前拒绝**，一个动作都不发。
+- **超时=失败**：停下整条批量，报预算/实际耗时/探了几轮/最后一轮看到什么，并明说「后续步骤没有执行」。
+- **没有 if / 循环 / 变量 / 值断言**。它只会「等这个条件成立，然后继续」，写完即止。
+
+实测（2026-11-29，0.30.32）：
+- 树命中 `expect{text:"Opus"}` → **0.2 s / 1 轮**（`Button「模型：Opus 5.5 高」`）；
+- 只有 OCR 能命中时 → **0.6 s / 1 轮**（`文字「文档」`）；
+- 两步连跑 `Ran 2 of 2`，第一步等到、第二步真的执行了（有落点与命中行）；
+- 超时：预算 800 ms、实际 **3.1 s**、1 轮——一轮探测本身（大窗口 OCR）就会越过预算，所以报错里同时给预算和实际耗时；后续步骤没有执行。
+
+代价：一轮探测是"一次 find（60–280 ms）+ 每两轮一次 OCR（大窗口 0.6–3 s）"，所以它省的是**一次调用和一张图**，不是时间。
+
+
 
 ## 三、重复/小控件：用 target 或 anchor，不要用坐标
 

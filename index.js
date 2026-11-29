@@ -4130,7 +4130,7 @@ export function apply(ctx, config) {
   })))
 
   /** Step actions a batch understands, and the tool each one reuses. */
-  const STEP_ACTIONS = ['click', 'drag', 'scroll', 'type', 'key', 'focus', 'wait']
+  const STEP_ACTIONS = ['click', 'drag', 'scroll', 'type', 'key', 'focus', 'wait', 'expect']
   const STEP_TOOL = {
     click: `${TOOL_PREFIX}click`,
     drag: `${TOOL_PREFIX}drag`,
@@ -4157,7 +4157,82 @@ export function apply(ctx, config) {
     if (action === 'key') return `按键 ${step.spec ?? ''}`
     if (action === 'focus') return `切到窗口 ${step.handle ?? ''}`
     if (action === 'wait') return `等待 ${step.ms ?? 0} ms`
+    if (action === 'expect') {
+      const text = typeof step.text === 'string' ? step.text : '?'
+      return `${step.state === 'absent' ? '等「' + text + '」消失' : '等「' + text + '」出现'}（≤${Number.isInteger(step.timeoutMs) ? step.timeoutMs : 3000} ms）`
+    }
     return action
+  }
+
+  /**
+   * Wait until some text shows up (or goes away), then continue the batch.
+   *
+   * Two probes, in this order: the control tree first (`find`), then OCR. The tree
+   * alone is not enough here — a Chromium window whose tree is thin answers `find`
+   * with 200 elements and misses the sidebar, so an expect that trusted the tree
+   * would sit there timing out while the text is plainly on screen.
+   *
+   * A timeout is a failure, never a quiet continue: the caller sees the step, the
+   * budget, the probes and what the last round did see.
+   */
+  async function waitForCondition(step, exec) {
+    const wanted = typeof step.text === 'string' ? step.text.trim() : ''
+    if (wanted.length === 0) throw new Error('expect 需要一个 text（要等的文字）。什么都没执行。')
+    const wantAbsent = step.state === 'absent'
+    const budget = Number.isInteger(step.timeoutMs) ? step.timeoutMs : 3000
+    const target = zoomTarget(step, exec)
+    const scope = target.handle === undefined ? {} : { handle: target.handle }
+    const started = Date.now()
+    let probes = 0
+    let lastSeen = ''
+    for (;;) {
+      probes += 1
+      let present = false
+      let saw = ''
+      try {
+        const found = await resolveTarget({
+          text: wanted,
+          ...typeof step.role === 'string' && step.role.length > 0 ? { role: step.role } : {},
+          ...target.handle === undefined ? {} : { window: target.handle },
+        }, exec)
+        present = true
+        saw = `${found.type}「${found.name}」`
+      } catch (error) {
+        lastSeen = error?.message ?? ''
+      }
+      // OCR every other round: a find is ~60 ms, an OCR is ~100-300 ms, and the
+      // text we are waiting for usually stays there once it appears.
+      if (!present && probes % 2 === 1) {
+        try {
+          const read = await readScreenText(scope)
+          const lines = Array.isArray(read.lines) ? read.lines : []
+          const needle = wanted.toLowerCase()
+          const hit = lines.find((line) => String(line.text ?? '').toLowerCase().includes(needle))
+          if (hit !== undefined) {
+            present = true
+            saw = `文字「${String(hit.text).slice(0, 40)}」`
+          } else if (lines.length > 0 && lastSeen === '') {
+            lastSeen = `OCR 读到 ${lines.length} 行，前几行：`
+              + lines.slice(0, 5).map((line) => `「${String(line.text ?? '').slice(0, 30)}」`).join(' ')
+          }
+        } catch { /* OCR 失败就当这一轮没看到，不算失败 */ }
+      }
+      if (present !== wantAbsent) {
+        const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+        return wantAbsent
+          ? `确认「${wanted}」不在（${elapsed} s，${probes} 轮）`
+          : `等到了 ${saw === '' ? `「${wanted}」` : saw}（${elapsed} s，${probes} 轮）`
+      }
+      if (Date.now() - started >= budget) {
+        const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+        throw new Error(
+          `expect 超时：${wantAbsent ? `「${wanted}」一直没有消失` : `没看到「${wanted}」`}`
+          + `（预算 ${budget} ms，实际 ${elapsed} s，探了 ${probes} 轮）。后续步骤没有执行。`
+          + (lastSeen === '' ? '' : `最后一轮看到的：${lastSeen.slice(0, 400)}`),
+        )
+      }
+      await new Promise((resolve) => { setTimeout(resolve, 200) })
+    }
   }
 
   /** Replay one planned step through the very implementation its own tool uses. */
@@ -4168,6 +4243,7 @@ export function apply(ctx, config) {
       await new Promise((resolve) => { setTimeout(resolve, ms) })
       return `waited ${ms} ms`
     }
+    if (action === 'expect') return await waitForCondition(step, exec)
     const toolName = STEP_TOOL[action]
     const perform = toolName === undefined ? undefined : actionPerforms.get(toolName)
     if (perform === undefined) {
@@ -4180,7 +4256,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}sequence`,
-    description: 'Run up to 24 planned steps in one call and take one screenshot at the end; stops at the first failure and names the step. Prefer this over one call per click.',
+    description: 'Run up to 24 planned steps in one call and take one screenshot at the end; stops at the first failure and names the step. Steps: click, drag, scroll, type, key, focus, wait (blind ms), expect (wait until text appears or disappears — ≤5 s each, ≤3 per call, ≤8 steps in a call that uses one). Prefer this over one call per click.',
     parameters: objectSchema({
       steps: {
         type: 'array',
@@ -4245,6 +4321,23 @@ export function apply(ctx, config) {
                 + 'screenshot, "screen" means physical screen pixels such as an OCR line.',
             },
             text: { type: 'string' },
+            role: {
+              type: 'string',
+              description: 'For an expect step: only match a control of this role (a UIA ControlType name such as Button).',
+            },
+            timeoutMs: {
+              type: 'integer',
+              description: 'For an expect step: how long to wait, 1..5000 ms (default 3000). Rejected before anything runs if out of range.',
+            },
+            state: {
+              type: 'string',
+              enum: ['present', 'absent'],
+              description: 'For an expect step: wait for the text to appear (default) or to disappear.',
+            },
+            window: {
+              type: 'integer',
+              description: 'For an expect step: the window to search; defaults to the window of the last capture.',
+            },
             submit: { type: 'boolean' },
             spec: { type: 'string' },
             repeat: { type: 'integer' },
@@ -4265,6 +4358,24 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const steps = Array.isArray(args?.steps) ? args.steps : []
       if (steps.length === 0) throw new Error('steps must hold at least one action')
+      // Limits are checked before anything runs: an over-long plan then costs nothing
+      // and cannot leave the desktop half-driven.
+      const expectSteps = steps.filter((step) => step?.action === 'expect')
+      if (expectSteps.length > 3) {
+        throw new Error(`一条 sequence 最多 3 个 expect，这次 ${expectSteps.length} 个——什么都没执行。`)
+      }
+      if (expectSteps.length > 0 && steps.length > 8) {
+        throw new Error(`含 expect 的 sequence 最多 8 步，这次 ${steps.length} 步——什么都没执行。`)
+      }
+      for (const step of expectSteps) {
+        if (step.timeoutMs !== undefined
+          && (!Number.isInteger(step.timeoutMs) || step.timeoutMs < 1 || step.timeoutMs > 5000)) {
+          throw new Error(`expect 的 timeoutMs 只能是 1..5000 的整数（这次 ${step.timeoutMs}）——什么都没执行。`)
+        }
+        if (step.state !== undefined && step.state !== 'present' && step.state !== 'absent') {
+          throw new Error(`expect 的 state 只能是 present 或 absent（这次 ${step.state}）——什么都没执行。`)
+        }
+      }
       const planned = steps.slice(0, settings.sequenceMaxSteps)
       await beginPresence(exec, `正在批量执行 ${planned.length} 步…`)
       await alignWindowTarget(exec)
