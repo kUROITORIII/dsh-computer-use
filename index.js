@@ -2877,16 +2877,56 @@ export function apply(ctx, config) {
    * OCR, and an ambiguous anchor is refused loudly instead of silently taking
    * the first match.
    */
+  /**
+   * The rectangle an anchor is allowed to live in, or undefined for the whole capture.
+   *
+   * OCR cannot tell a button label from the same words in a paragraph. When the window
+   * has "插件" in the sidebar AND in the chat text, the sidebar row loses that race.
+   * `within` narrows the search: either a literal screen rectangle, or a control
+   * description resolved through the control tree (which is the case that actually
+   * works for Electron windows).
+   */
+  async function anchorWithinRect(args, exec) {
+    const within = args?.within
+    if (within === undefined || within === null) return undefined
+    if (typeof within !== 'object') {
+      throw new Error('within 需要 {x,y,width,height}（屏幕像素）或 {text,role}（按控件找一块矩形）。')
+    }
+    const looksLikeRect = ['x', 'y', 'width', 'height'].every(key => Number.isInteger(within[key]))
+    if (looksLikeRect) {
+      if (within.width <= 0 || within.height <= 0) throw new Error('within 的 width/height 必须大于 0。')
+      return { x: within.x, y: within.y, width: within.width, height: within.height }
+    }
+    const spec = readTargetSpec(within)
+    if (spec === undefined) {
+      throw new Error('within 需要 {x,y,width,height}（屏幕像素）或 {text,role}（按控件找一块矩形）。')
+    }
+    const found = await resolveTarget(spec, exec)
+    return found.rect
+  }
+
   async function resolveAnchorPoint(args, exec) {
     const anchor = String(args.anchor).trim()
     const target = zoomTarget(args, exec)
     const result = await readScreenText({
       ...target.handle === undefined ? { monitor: settings.defaultMonitor } : { handle: target.handle },
     })
-    const lines = Array.isArray(result.lines) ? result.lines : []
+    const allLines = Array.isArray(result.lines) ? result.lines : []
+    const scope = await anchorWithinRect(args, exec)
+    // Centres decide, not corners: OCR boxes overlap the region edge by a few pixels.
+    const lines = scope === undefined
+      ? allLines
+      : allLines.filter((line) => {
+        const cx = line.x + line.width / 2
+        const cy = line.y + line.height / 2
+        return cx >= scope.x && cx <= scope.x + scope.width && cy >= scope.y && cy <= scope.y + scope.height
+      })
     const needle = anchor.toLowerCase()
     const hits = lines.filter((line) => String(line.text ?? '').toLowerCase().includes(needle))
-    const where = ocrTargetName(result)
+    const where = ocrTargetName(result) + (scope === undefined
+      ? ''
+      : `（限定在 ${scope.x},${scope.y} ${scope.width}×${scope.height} 内，` +
+        `那里有 ${lines.length}/${allLines.length} 行文字）`)
     if (hits.length === 0) {
       const sample = lines.slice(0, 5).map((line) => `「${line.text}」`).join(' ')
       throw new Error(`anchor 「${anchor}」 is not in ${where}; nothing was clicked.`
@@ -3531,6 +3571,23 @@ export function apply(ctx, config) {
         type: 'integer',
         description: 'With anchor: which match to use when more than one row contains the text, counted from the top, 0-based.',
       },
+      within: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'With anchor: only look for the text inside this region. Either a screen rectangle '
+          + '{x, y, width, height}, or a control description {text, role} whose rectangle bounds the search. Use it when '
+          + 'the same words appear both in the body text and in a toolbar — otherwise the body wins.',
+        properties: {
+          x: { type: 'integer', description: 'Left edge in physical screen pixels.' },
+          y: { type: 'integer', description: 'Top edge in physical screen pixels.' },
+          width: { type: 'integer' },
+          height: { type: 'integer' },
+          text: { type: 'string', description: 'Instead of a rectangle: a control name to bound the search.' },
+          role: { type: 'string' },
+          path: { type: 'string' },
+          window: { type: 'integer' },
+        },
+      },
       window: {
         type: 'integer',
         description: 'With anchor: the window whose text is searched. Defaults to the last captured window, else the screen; 0 forces the screen.',
@@ -4111,6 +4168,21 @@ export function apply(ctx, config) {
             dx: { type: 'integer' },
             dy: { type: 'integer' },
             match: { type: 'integer' },
+            within: {
+              type: 'object',
+              description: 'For a click step with anchor: bound the OCR search to {x,y,width,height} in screen pixels, or '
+                + 'to a control rectangle given as {text, role}.',
+              properties: {
+                x: { type: 'integer' },
+                y: { type: 'integer' },
+                width: { type: 'integer' },
+                height: { type: 'integer' },
+                text: { type: 'string' },
+                role: { type: 'string' },
+                path: { type: 'string' },
+                window: { type: 'integer' },
+              },
+            },
             button: { type: 'string', enum: ['left', 'right', 'middle', 'move'] },
             clicks: { type: 'integer' },
             from_x: { type: 'integer' },
