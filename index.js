@@ -3635,14 +3635,15 @@ export function apply(ctx, config) {
           let aimedRect = hitRect(aimedHit)
           let aimedKind = String(aimedHit?.controlType ?? '')
           aimedName = hitLabel(aimedHit)
-          // Chromium builds its accessibility tree lazily: right after DSH restarts the
-          // whole window answers with one Group covering everything. Taking that as
-          // "the control under the point" would silently disable the landing check.
+          // Chromium's hit test fails intermittently (measured ~20%, even on a warm
+          // window that was idle for 5 s): one answer comes back as the window root and
+          // the very next one is right. The helper now re-asks internally and reports
+          // coldRetries / coldStill — only an OLDER helper leaves the retry to us.
           const captureForGuard = captures.get(exec.agent?.id ?? '')
           const shotArea = (captureForGuard?.screenWidth ?? 0) * (captureForGuard?.screenHeight ?? 0)
           let coversWhole = aimedRect !== undefined && shotArea > 0
             && aimedRect.width * aimedRect.height >= shotArea * 0.9
-          if (coversWhole) {
+          if (coversWhole && aimedHit?.coldRetries === undefined) {
             // Chromium answers the first FromPoint of a rebuild with the window root.
             // Measured recovery is on the NEXT probe (sometimes 20 ms later), so short
             // steps beat one fixed wait: same worst case, more chances to get a real hit.
