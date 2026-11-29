@@ -2101,24 +2101,33 @@ export function apply(ctx, config) {
     const mapping = `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
       + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
       + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
-    if (unchanged) {
+    // Dedupe is only safe when the picture the model already holds is the SAME target
+    // as this one. It used to compare "agent + target + region" for the hash but then
+    // hand back whatever this agent captured last: zoom A -> full screen -> zoom A
+    // (identical pixels) returned the full-screen record while the text said the
+    // coordinates were the zoom region, and every click after it landed wrong.
+    const kept = unchanged ? captures.get(agentKey) : undefined
+    const keptMatches = kept !== undefined
+      && kept.kind === record.kind
+      && kept.handle === record.handle
+      && kept.imageWidth === record.imageWidth
+      && kept.imageHeight === record.imageHeight
+      && (kept.regionOffsetX ?? null) === (record.regionOffsetX ?? null)
+      && (kept.regionOffsetY ?? null) === (record.regionOffsetY ?? null)
+    if (unchanged && keptMatches) {
       presence.action('capture', '画面没有变化（未附新图）')
       consecutiveFailures = 0
-      const kept = captures.get(agentKey)
       // The pixels were just proven identical to what the model already holds, so
       // that picture is current again — otherwise a long turn would keep warning
       // about an image it has already re-verified.
-      if (kept !== undefined && kept.handle === record.handle
-        && kept.imageWidth === record.imageWidth && kept.imageHeight === record.imageHeight) {
-        kept.shotAt = Date.now()
-        kept.at = Date.now()
-        // The host just cached a fresh bitmap whose pixels are identical to the one
-        // this record describes; the old captureId is dead, so take the new one or
-        // every later stale check would report "cache gone".
-        if (typeof record.captureId === 'string') {
-          kept.captureId = record.captureId
-          kept.capturedRect = record.capturedRect
-        }
+      kept.shotAt = Date.now()
+      kept.at = Date.now()
+      // The host just cached a fresh bitmap whose pixels are identical to the one this
+      // record describes; the old captureId is dead, so take the new one or every later
+      // stale check would report "cache gone".
+      if (typeof record.captureId === 'string') {
+        kept.captureId = record.captureId
+        kept.capturedRect = record.capturedRect
       }
       return {
         record: kept ?? record,
@@ -3163,12 +3172,18 @@ export function apply(ctx, config) {
    * bitmap of the last capture and re-shoots just the target rectangle, pixel by pixel.
    */
   function staleCheckBox(screenX, screenY, target) {
-    if (target !== undefined && target.width > 0 && target.height > 0) {
-      const width = Math.min(240, Math.round(target.width))
-      const height = Math.min(160, Math.round(target.height))
-      return { x: Math.round(target.x), y: Math.round(target.y), width, height }
+    if (target === undefined || !(target.width > 0) || !(target.height > 0)) {
+      return { x: Math.round(screenX - 60), y: Math.round(screenY - 60), width: 120, height: 120 }
     }
-    return { x: Math.round(screenX - 60), y: Math.round(screenY - 60), width: 120, height: 120 }
+    const width = Math.min(240, Math.round(target.width))
+    const height = Math.min(160, Math.round(target.height))
+    // The box has to contain the point being clicked. Cutting a wide row from its
+    // top-left corner (the first version) could compare a rectangle the click is not
+    // even inside — the exact case a stale check exists for.
+    const place = (value, low, span, size) => (span <= size ? low : Math.max(low, Math.min(value - size / 2, low + span - size)))
+    const x = place(screenX, Math.round(target.x), Math.round(target.width), width)
+    const y = place(screenY, Math.round(target.y), Math.round(target.height), height)
+    return { x: Math.round(x), y: Math.round(y), width, height }
   }
 
   async function verifyStalePoint(exec, screenX, screenY, target) {

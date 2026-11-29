@@ -673,7 +673,10 @@ $script:captureCache = $null
 $script:captureSerial = 0
 $script:captureCacheMaxPixels = 30000000
 
-function Set-CaptureCache($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [string]$kind, [long]$handle, [bool]$printed, $masks) {
+# $window = 截图当时整个窗口的 @(x, y, width, height)，只在 PrintWindow 来源时需要：
+# zoomshot 从窗口里裁一块时，缓存的是那一块，但 patchdiff 重拍的是整窗，
+# 要靠它核对窗口尺寸、并把屏幕坐标换成窗口内坐标。不给就当缓存就是整窗。
+function Set-CaptureCache($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [string]$kind, [long]$handle, [bool]$printed, $masks, $window = $null) {
     $script:captureSerial = $script:captureSerial + 1
     $id = 'c{0}-{1}' -f $script:captureSerial, [DateTime]::UtcNow.Ticks
     if ($null -ne $script:captureCache) {
@@ -683,9 +686,11 @@ function Set-CaptureCache($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, 
     if (([long]$width * [long]$height) -gt $script:captureCacheMaxPixels) { return $id }
     try {
         $copy = $bitmap.Clone((New-Object System.Drawing.Rectangle 0, 0, $width, $height), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        if ($null -eq $window) { $window = @($x, $y, $width, $height) }
         $script:captureCache = [ordered]@{
             id = $id; bitmap = $copy; x = $x; y = $y; width = $width; height = $height
             kind = $kind; handle = $handle; printed = $printed; masks = @($masks)
+            windowX = [int]$window[0]; windowY = [int]$window[1]; windowWidth = [int]$window[2]; windowHeight = [int]$window[3]
         }
     } catch { $script:captureCache = $null }
     return $id
@@ -730,7 +735,9 @@ function Invoke-PatchDiff($argsIn) {
     try {
         if ($cache.kind -eq 'window' -and $cache.printed -and $cache.handle -ne 0) {
             $box = [DshWin]::VisibleRectOf($cache.handle)
-            if ($null -eq $box -or [int]$box[2] -ne [int]$cache.width -or [int]$box[3] -ne [int]$cache.height) {
+            # 比的是整窗尺寸（windowWidth/Height），不是缓存块的尺寸：zoomshot 从窗口
+            # 里裁出的一块，缓存只有那一块，PrintWindow 重拍出来的却是整窗。
+            if ($null -eq $box -or [int]$box[2] -ne [int]$cache.windowWidth -or [int]$box[3] -ne [int]$cache.windowHeight) {
                 # 窗口没了或尺寸变了：缓存的局部坐标不再对得上。
                 return [ordered]@{ ok = $false; reason = 'out-of-rect'; captureId = $wantId }
             }
@@ -738,7 +745,8 @@ function Invoke-PatchDiff($argsIn) {
             $graphics = [System.Drawing.Graphics]::FromImage($fresh)
             $hdc = $graphics.GetHdc()
             try { $null = [DshWin]::PrintWindow([IntPtr]$cache.handle, $hdc, 2) } finally { $graphics.ReleaseHdc($hdc); $graphics.Dispose() }
-            $freshRect = $local
+            # 重拍位图的原点是截图当时的窗口左上角，不是缓存块的左上角。
+            $freshRect = New-Object System.Drawing.Rectangle ($left - [int]$cache.windowX), ($top - [int]$cache.windowY), $w, $h
         } else {
             $fresh = New-Object System.Drawing.Bitmap $w, $h
             $graphics = [System.Drawing.Graphics]::FromImage($fresh)
@@ -796,7 +804,8 @@ function Invoke-ZoomShot($argsIn) {
         }
         $zoomHandle = 0
         if ($null -ne $source.handle) { $zoomHandle = [long]$source.handle }
-        $captureId = Set-CaptureCache $cropped.bitmap ([int]$cropped.x) ([int]$cropped.y) ([int]$cropped.width) ([int]$cropped.height) ([string]$source.kind) $zoomHandle ($source.printed -eq $true) $zoomMasks
+        $zoomWindow = @([int]$source.x, [int]$source.y, [int]$source.width, [int]$source.height)
+        $captureId = Set-CaptureCache $cropped.bitmap ([int]$cropped.x) ([int]$cropped.y) ([int]$cropped.width) ([int]$cropped.height) ([string]$source.kind) $zoomHandle ($source.printed -eq $true) $zoomMasks $zoomWindow
         $output = $cropped.bitmap
         $imageWidth = [int]$cropped.width
         $imageHeight = [int]$cropped.height
