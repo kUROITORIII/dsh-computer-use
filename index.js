@@ -2161,7 +2161,8 @@ export function apply(ctx, config) {
       + `${isRegion ? `:r:${region.x},${region.y},${region.width},${region.height}` : ''}`
     const hash = createHash('sha1').update(bytes).digest('hex')
     const unchanged = settings.dedupeShots && lastShotHash.get(targetKey) === hash
-    lastShotHash.set(targetKey, hash)
+    // 这个哈希只在图真的交到模型手里之后才记（见下）。提前记的话，saveImage 失败
+    // 会让下一次截图回「画面没变，你手里那张仍有效」——可那张其实没送到。
     const record = {
       kind: isWindow ? 'window' : 'screen',
       screenX,
@@ -2267,6 +2268,7 @@ export function apply(ctx, config) {
       }
     }
     const ref = await attachments.saveImage({ data: bytes, mediaType: 'image/png', name: 'capture.png' })
+    lastShotHash.set(targetKey, hash)
     captures.set(agentKey, record)
     if (isWindow) startTargetTracking(record)
     else stopTargetTracking()
@@ -3439,7 +3441,15 @@ export function apply(ctx, config) {
   /** A small picture signature around a point, for "did the click change anything". */
   async function sampleSignature(x, y) {
     const size = 120
-    const region = { x: Math.max(0, x - size / 2), y: Math.max(0, y - size / 2), width: size, height: size }
+    // 副屏可能落在主屏左边或上边（负坐标）。夹到 0 会把采样点挪到另一块屏上，
+    // 「画面没变化」就变成拿别处的像素在比。夹的是虚拟桌面边界，不是 0。
+    const bounds = await screenBounds()
+    const region = {
+      x: Math.max(bounds.left, x - size / 2),
+      y: Math.max(bounds.top, y - size / 2),
+      width: size,
+      height: size,
+    }
     try {
       const result = await host.request('signature', region, 3_000)
       return Array.isArray(result?.samples) ? result.samples : undefined
