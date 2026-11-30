@@ -92,6 +92,9 @@ export class DesktopHost {
 
       this.#buffer = ''
       this.#stderrTail = ''
+      // 解码器不能跨进程复用：上一个 helper 若死在多字节字符中间，它内部残留的半个
+      // 字符会让新进程的第一行（ready）解不出来，20 秒后报「没启动」（D6）。
+      this.#decoder = new StringDecoder('utf8')
 
       const startupTimer = setTimeout(() => {
         if (settled) return

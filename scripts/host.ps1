@@ -1271,7 +1271,7 @@ function Get-ChangedCrop($bitmap, [int]$x, [int]$y, [int]$width, [int]$height, [
 
     $now = Get-BitmapBytes $bitmap (New-Object System.Drawing.Rectangle 0, 0, $width, $height)
     $was = Get-BitmapBytes $cache.bitmap (New-Object System.Drawing.Rectangle 0, 0, $cache.width, $cache.height)
-    $stat = [DshPatch]::Box($was.bytes, $was.stride, $now.bytes, $now.stride, $width, $height, 24, $border)
+    $stat = [DshPatch]::Box($was.bytes, $was.stride, $now.bytes, $now.stride, $width, $height, 12, $border)
     $changed = [int]$stat[0]
     if ($changed -le 0) { return $null }
 

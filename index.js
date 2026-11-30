@@ -1104,8 +1104,16 @@ export function apply(ctx, config) {
     applyPauseState(!paused, settings.pauseHotkey)
   })
 
+  /**
+   * 暂停热键没注册上时，光写日志等于让用户以为有刹车。
+   * 这里记下状态、在卡片上明说，并让 `computer_paused status` 带出来。
+   */
+  let pauseHotkeyFailure = ''
   presence.on('pause-failed', ({ hotkey }) => {
-    console.warn(`[computer-use] pause hotkey ${hotkey} could not be registered`)
+    pauseHotkeyFailure = String(hotkey ?? settings.pauseHotkey ?? '').trim()
+    console.warn(`[computer-use] pause hotkey ${pauseHotkeyFailure} could not be registered`)
+    setStatus('⚠ 暂停热键没注册上（改用 /pause）')
+    presence.action('error', `暂停热键 ${pauseHotkeyFailure || '(空)'} 没能注册——要暂停请输入 /pause，或点卡片上的暂停。`)
   })
 
   /** How the user lifts the brake, spelled out for the places that say so. */
@@ -1140,9 +1148,12 @@ export function apply(ctx, config) {
       if (action === 'pause' && !paused) applyPauseState(true, pauseKeyLabel())
       if (action === 'resume' && paused) applyPauseState(false, pauseKeyLabel())
       return {
-        summary: paused
+        summary: (paused
           ? `已暂停：点击、按键、滚动和 UIA 动作全部被拒绝。恢复方式：按 ${pauseKeyLabel()}，或让主人发 /pause off。`
-          : '没有暂停，输入是允许的。',
+          : '没有暂停，输入是允许的。')
+          + (pauseHotkeyFailure.length > 0
+            ? `\n⚠ 暂停热键 ${pauseHotkeyFailure} 没能注册（可能被别的程序占用）——这个键现在不刹车，请用 /pause 或卡片上的暂停。`
+            : ''),
       }
     },
   }))
@@ -2258,6 +2269,9 @@ export function apply(ctx, config) {
     if (unchanged && keptMatches) {
       presence.action('capture', '画面没有变化（未附新图）')
       setFailures(exec, 0)
+      // 这一张不会交给模型，文件也没有任何用途：`keepShots > 0` 时它本来会留在盘上，
+      // 连续 N 张「没变化」就多留 N 个文件（E1）。删掉它，别指望下一张有变化的来清。
+      await rm(file, { force: true }).catch(() => { })
       // The pixels were just proven identical to what the model already holds, so
       // that picture is current again — otherwise a long turn would keep warning
       // about an image it has already re-verified.
@@ -2313,8 +2327,6 @@ export function apply(ctx, config) {
       activeWindowLabel = `${active.title.slice(0, 24)} · 仅点击`
     }
     try {
-      const thumb = path.join(directory, `thumb-${Date.now()}.png`)
-      await writeFile(thumb, bytes)
       // Prune after the new frame is on disk, so the count includes it and the
       // folder settles at exactly `keepShots` screenshots.
       await pruneShots(directory)
@@ -2323,18 +2335,20 @@ export function apply(ctx, config) {
         : isWindow
           ? `截取了窗口「${record.title || '未命名'}」`
           : `截取了显示器 ${monitor}（${screenWidth}×${screenHeight}）`
-      // The preview goes first: it loads the file with OnLoad, and whoever shows the
-      // picture also owns deleting it.
-      // The preview goes first: it loads the file with OnLoad, and whoever shows the
-      // picture also owns deleting it. It now appears in every mode — beside the
-      // docked panel, beside the floating card, or in the chosen corner when no
-      // control window is on screen.
       const rect = await previewRect()
       lastPreviewRect = rect.follow === undefined
         ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
         : null
       lastPreviewAt = lastPreviewRect === null ? 0 : Date.now()
+      // 缩略图只在**真的有人要显示它**时写：以前每张图无条件写一遍，绝大多数情况
+      // 下一句就把它删了——白白多一次全分辨率 PNG 编码和落盘（E2）。
+      const writeThumb = async () => {
+        const file2 = path.join(directory, `thumb-${Date.now()}.png`)
+        await writeFile(file2, bytes)
+        return file2
+      }
       if (rect !== undefined) {
+        const thumb = await writeThumb()
         presence.preview({
           path: thumb,
           caption: `${feedText} · ${captured.imageWidth}×${captured.imageHeight}`,
@@ -2349,12 +2363,12 @@ export function apply(ctx, config) {
       } else if (presence.visible) {
         lastPreviewRect = null
         lastPreviewAt = 0
+        const thumb = await writeThumb()
         presence.action('capture', feedText, thumb)
       } else {
-        // Nothing on screen shows the picture: drop it straight away.
+        // Nothing on screen shows the picture: there is nothing to write.
         lastPreviewRect = null
         lastPreviewAt = 0
-        void rm(thumb, { force: true }).catch(() => { })
       }
     } catch { /* the feed preview is optional */ }
     // Looking at the screen is how a stuck run recovers, so it clears the count.
@@ -2940,7 +2954,9 @@ export function apply(ctx, config) {
       schema: SCREENSHOT_VALUE_SCHEMA,
       render: renderCapture,
     },
-    isConcurrencySafe: () => true,
+    // 会写 captures（"上一张图"的坐标映射）的工具不能并发：两路同时截图时，
+    // 哪一张算"上一张"取决于谁后回来，坐标就可能配错图。
+    isConcurrencySafe: () => false,
     async execute(args, exec) {
       await beginPresence(exec, '正在截屏…')
       const result = await captureOnce(exec, {
@@ -3748,7 +3764,9 @@ export function apply(ctx, config) {
       schema: SCREENSHOT_VALUE_SCHEMA,
       render: renderCapture,
     },
-    isConcurrencySafe: () => true,
+    // 会写 captures（"上一张图"的坐标映射）的工具不能并发：两路同时截图时，
+    // 哪一张算"上一张"取决于谁后回来，坐标就可能配错图。
+    isConcurrencySafe: () => false,
     async execute(args, exec) {
       const space = args?.space === 'screen' ? 'screen' : 'image'
       const x = integerArg(args, 'x')
@@ -4881,7 +4899,9 @@ export function apply(ctx, config) {
       schema: SCREENSHOT_VALUE_SCHEMA,
       render: renderCapture,
     },
-    isConcurrencySafe: () => true,
+    // 会写 captures（"上一张图"的坐标映射）的工具不能并发：两路同时截图时，
+    // 哪一张算"上一张"取决于谁后回来，坐标就可能配错图。
+    isConcurrencySafe: () => false,
     async execute(args, exec) {
       const mode = ['auto', 'always', 'never'].includes(args?.image) ? args.image : 'auto'
       const ocrMode = args?.ocr === 'never' ? 'never' : 'auto'
