@@ -87,6 +87,9 @@ public static class DshWin
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    // 剪贴板序号：每次剪贴板内容被写就加一。用它判断「还是我们放的那段」比读回文字比更准，
+    // 用户自己复制了同一段字也能分出来（S3）。
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
@@ -1637,6 +1640,9 @@ function Invoke-Type($argsIn) {
     }
     Assert-RequestFresh '输入文字'
     Set-ClipboardText $text -KeepOutOfHistory
+    # 序号要**紧接**着写剪贴板取：以前放在 1.2 秒后记状态那一行（粘贴之后 0.45s），
+    # 这中间别人（包括用户）改一次剪贴板，改动就被算进基线，还原时序号仍然相等 → 误还。
+    $seqAfterWrite = [uint32][DshWin]::GetClipboardSequenceNumber()
     Start-Sleep -Milliseconds 200
     # 取快照 / 写剪贴板也可能花掉几秒（原内容是大图），按下 Ctrl+V 之前再比一次。
     Assert-RequestFresh '粘贴'
@@ -1664,7 +1670,7 @@ function Invoke-Type($argsIn) {
     $needsRestore = $true
     if ($null -ne $snapshot.text -and $snapshot.text -ceq $text) { $needsRestore = $false }
     if ($needsRestore) {
-        $script:clipRestore = @{ text = $text; snapshot = $snapshot; due = [DateTime]::UtcNow.AddMilliseconds(1200) }
+        $script:clipRestore = @{ text = $text; snapshot = $snapshot; due = [DateTime]::UtcNow.AddMilliseconds(1200); seq = $seqAfterWrite }
     }
     return [ordered]@{ acted = 'type'; characters = $text.Length; submitted = ($argsIn.submit -eq $true) }
 }
@@ -1684,9 +1690,19 @@ function Complete-ClipboardRestore([bool]$waitForDue) {
     }
     $script:clipRestore = $null
     try {
-        $current = Get-ClipboardTextSafe
-        # 只有剪贴板里仍是我们放的那段字才还；别人已经换过内容（文字、图片、文件都可能）就不碰。
-        if ($null -ne $current -and $current -ceq $pending.text) { Restore-ClipboardSnapshot $pending.snapshot }
+        # 剪贴板序号（S3）：写下文字之后记一次，还原前再读一次——相等就说明没人动过，连
+        # 「用户自己复制了同一段字」也能分出来（以前是读回文字比，那种情况会被误还）。
+        # 序号取不到（返回 0，极老系统或 API 失败）时退回读回文字比较。
+        $seqBefore = [uint32]$pending.seq
+        $seqNow = [uint32][DshWin]::GetClipboardSequenceNumber()
+        $ours = $false
+        if ($seqBefore -gt 0 -and $seqNow -gt 0) {
+            $ours = ($seqNow -eq $seqBefore)
+        } else {
+            $current = Get-ClipboardTextSafe
+            $ours = ($null -ne $current -and $current -ceq $pending.text)
+        }
+        if ($ours) { Restore-ClipboardSnapshot $pending.snapshot }
     } catch { }
 }
 
