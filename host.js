@@ -218,7 +218,10 @@ export class DesktopHost {
       }, timeoutMs)
       this.#pending.set(id, { resolve, reject, timer })
       try {
-        child.stdin.write(`${JSON.stringify({ id, op, args })}\n`)
+        // D1: 每行都写上「这条请求过了什么时候就不值得再跑」。helper 是逐条读的，上一条卡住
+        // 时这一行会排在管道里；等它被读到可能早已超过我们的超时（调用方已按失败处理），
+        // 那时再点/再打就是「报失败的动作几十秒后自己发生」。host.ps1 只对会动的操作比这个时间。
+        child.stdin.write(`${JSON.stringify({ id, op, args, notAfter: Date.now() + timeoutMs })}\n`)
       } catch (error) {
         clearTimeout(timer)
         this.#pending.delete(id)

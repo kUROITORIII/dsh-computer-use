@@ -15,6 +15,10 @@ $script:stdoutWriter.AutoFlush = $true
 # anything. Only the pause operation itself and the read-only operations pass.
 $script:paused = $false
 
+# 会真动鼠标 / 键盘 / 前台 / 控件的操作。暂停要拦它们；D1 也靠这张表决定「超时之后才轮到
+# 的那条请求」不许执行——读类操作（截图、树、窗口）过期执行无害，不拦。
+$script:actingOps = @('click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus', 'dock')
+
 $script:dshSource = @'
 using System;
 using System.Collections.Generic;
@@ -2712,8 +2716,21 @@ function Invoke-Request($request) {
     }
     # Everything that moves the pointer, presses a key, takes the foreground, or
     # acts on a control is input. Reading (screenshots, trees, windows) is not.
-    if ($script:paused -and @('click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus', 'dock') -contains $op) {
+    if ($script:paused -and $script:actingOps -contains $op) {
         throw 'PAUSED: 主人按了暂停键，所有输入都被拒绝。等他放开再继续。'
+    }
+    # D1：调用方按超时报了失败、这条请求却还排在 helper 的管道里 —— 轮到它时别再执行。
+    # 典型现场：上一条输入卡在 UIA 里，Node 20 秒后报失败并派下一条点击；那条点击要等卡住
+    # 的那条结束才被读到，模型可能早已换了计划，落地就成了「报失败的动作几十秒后自己发生」。
+    # 调用方每写一行都带 notAfter（写出的时刻 + 它自己的超时）；这里只在真执行前比一次。
+    if ($null -ne $request.notAfter) {
+        $notAfter = [long]$request.notAfter
+        if ($notAfter -gt 0 -and $script:actingOps -contains $op) {
+            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            if ($nowMs -gt $notAfter) {
+                throw "EXPIRED: 这条 $op 请求在队列里等到超过了调用方的超时（它已按失败处理），所以没有执行。"
+            }
+        }
     }
     switch ($op) {
         'pause' {
