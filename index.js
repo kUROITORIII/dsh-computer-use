@@ -265,7 +265,7 @@ export const Config = z.object({
   dockHotkey: textField('', '停靠/悬浮切换热键，留空=关闭'),
   hotkeyMode: z.union(['summon', 'prompt']).default('summon').description('召唤热键只叫起，还是同时发一句话').volatile(),
   hotkeyPrompt: textField('继续', 'hotkeyMode=prompt 时替你发出的那句话'),
-  approval: z.union(APPROVAL_MODES).default('never').description('危险动作要不要先在卡片里问一句').volatile(),
+  approval: z.union(APPROVAL_MODES).default('never').description('输入动作要不要先在卡片里问一句（点击 / 拖动 / 滚动 / 输入 / 按键 / UIA / 聚焦 / 停靠都会问；删、发送这类危险动作另有按名字的确认护栏）').volatile(),
   activateBeforeActing: boolField(true, '动作前把目标窗口提到前台'),
   clickPreview: boolField(true, '旧键：等价于 effectClickPoint'),
   previewMs: numberField(260, '落点光圈停留时间（毫秒）'),
@@ -5017,7 +5017,7 @@ export function apply(ctx, config) {
       toolRow(`读取了「${title}」的控件树：${actionable} 个可操作控件`)
       const header = `窗口「${title}」[${handle}]：${tree.count} 个元素，${actionable} 个可操作。`
         + ' 用 computer_ui 的 path 直接操作（invoke/select/toggle/expand/focus/value），不需要截图。'
-        + ' 列表里的 @x,y 是物理屏幕像素，只用来估算位置——不要把它们交给 computer_click，那个工具吃的是截图图像坐标。'
+        + ' 列表里的 @x,y 是物理屏幕像素：要按它们点，就在 computer_click / drag / scroll 上带 space:"screen"（不带的话默认读上一张截图里的图像坐标）。'
         + ` ${snapshotHint(snapshot)}`
       return {
         summary: rows.length === 0

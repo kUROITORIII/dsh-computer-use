@@ -277,7 +277,7 @@ window.__ModuleLoader__.load({
         group('控制权', '暂停键是真正的主动权：按一下，所有点击、按键、滚动和 UIA 动作都被拒绝。', [
           h(TextRow, { key: 'pauseHotkey', name: 'pauseHotkey', label: '暂停热键', hint: '例如 ctrl+alt+q；留空 = 关闭', value: values.pauseHotkey, disabled, onWrite: write }),
           h(SelectRow, {
-            key: 'approval', name: 'approval', label: '危险动作要不要先问', value: values.approval, disabled,
+            key: 'approval', name: 'approval', label: '输入动作要不要先问', value: values.approval, disabled,
             options: [
               { value: 'never', label: '从不问（最快）' },
               { value: 'once-per-session', label: '每个会话问一次' },

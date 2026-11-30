@@ -62,7 +62,7 @@
 | 键 | 默认 | 取值 | 作用 |
 | --- | --- | --- | --- |
 | `pauseHotkey` | `ctrl+alt+q` | 热键字符串，空 = 关闭 | 主人的刹车：按一下，所有输入被拒绝；再按恢复。被别的软件占用时用 `/pause` 兜底 |
-| `approval` | `never` | `never` / `once-per-session` / `every-action` | 危险动作要不要先在卡片里问一句。**注意**：schema 默认是 `never`，只有写入非法值时才回落成 `once-per-session` |
+| `approval` | `never` | `never` / `once-per-session` / `every-action` | 输入动作要不要先在卡片里问一句：点击 / 拖动 / 滚动 / 输入 / 按键 / UIA / 聚焦 / 停靠**都会**问。危险动作（删除、发送、覆盖…）另有按名字的确认护栏（`confirm:"yes"`），与这一档互相独立。**注意**：schema 默认是 `never`，只有写入非法值时才回落成 `once-per-session` |
 | `activateBeforeActing` | `true` | true/false | 动作前是否把目标窗口提到前台。关掉更少打扰，但按键可能落错窗口 |
 | `clickSnap` | `true` | 开关 | 坐标点击前把点吸附到附近唯一控件的中心（0.28.0） |
 | `snapRadius` | `24` | 6–80 px | 吸附半径：点落在控件外多远还能吸回来 |
