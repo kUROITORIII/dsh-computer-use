@@ -2719,13 +2719,13 @@ export function apply(ctx, config) {
       const permanentDelete = action === 'delete' && input.permanent === true
       // 永久删除 / 移动 / 覆盖才算危险动作；挪进回收区是可逆的，按普通动作走策略
       // （默认 approval:"never" 时不会弹卡）。
-      const destructive = permanentDelete || action === 'move' || (action === 'copy' && input.overwrite === true)
+      // 只有「会覆盖已有内容」的操作才走危险确认卡（覆盖不可逆）。`move` 是可逆的
+      // （挪回去就还原），而且目标已存在时下面会直接拒绝，所以按普通动作走策略。
+      const destructive = action === 'copy' && input.overwrite === true
       await beginPresence(exec, `正在处理文件（${action}）…`)
       if (destructive) {
-        await requireApproval(exec, `${TOOL_PREFIX}files`, permanentDelete ? '永久删除磁盘上的文件' : '改动磁盘上的文件', {
-          title: permanentDelete
-            ? 'DeepSeek 想永久删除文件'
-            : action === 'move' ? 'DeepSeek 想移动文件' : 'DeepSeek 想覆盖文件',
+        await requireApproval(exec, `${TOOL_PREFIX}files`, '覆盖磁盘上的文件', {
+          title: 'DeepSeek 想覆盖文件',
           detail: `${source ?? input.path ?? ''}${destination === undefined ? '' : ` → ${destination}`}`,
           label: '文件操作',
           danger: true,
