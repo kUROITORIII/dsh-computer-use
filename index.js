@@ -1860,6 +1860,8 @@ export function apply(ctx, config) {
 
   /** Where the floating capture preview sits, so it can be masked out of captures. */
   let lastPreviewRect = null
+  /** 预览是什么时候挂上去的：只有还在 `previewShotMs` 生命周期内才值得抹平。 */
+  let lastPreviewAt = 0
   /** Where the user last dragged the preview; wins over the corner setting. */
   let manualPreview
   /** Corner setting seen last call, so choosing a corner clears a stale drag. */
@@ -2095,22 +2097,16 @@ export function apply(ctx, config) {
     const file = path.join(directory, `screen-${Date.now()}-${Math.random().toString(36).slice(2)}.png`)
     let captured
     let bytes
-    // Our own panel floats above the app and repaints on every capture, which made
-    // two stills of the same screen differ byte for byte and defeated the duplicate
-    // check. It covers whatever is behind it anyway, so painting it flat loses no
-    // information the model could otherwise have had. The capture preview is ours
-    // too, so it goes the same way.
+    // 只抹「此刻真的挂在屏幕上」的截图预览。两个坑：
+    // ① `lastPreviewRect` 在预览自动收起后不会被清掉，于是下一次整屏截图会拿一块
+    //    过期的矩形去抹——那块地方可能是用户正在看的面板（2026-11-30 Annotate 报的
+    //    「全屏截图把右侧文档面板抹成灰块」就是这个）。
+    // ② 停靠窗口（DSH 自己的窗口）不是本插件的浮层，**不抹**：整屏截图看不见自己的
+    //    应用窗口，等于把验收对象遮住了。
+    const previewAlive = lastPreviewRect !== null
+      && Date.now() - lastPreviewAt < Math.max(1_000, settings.previewShotMs)
     const masks = []
-    if (windowHandle === undefined && docked !== null && docked.rect !== undefined
-      && Number.isInteger(docked.rect.x) && Number.isInteger(docked.rect.y)) {
-      masks.push({
-        x: docked.rect.x - 6,
-        y: docked.rect.y - 6,
-        width: docked.rect.width + 12,
-        height: docked.rect.height + 12,
-      })
-    }
-    if (windowHandle === undefined && lastPreviewRect !== null) {
+    if (windowHandle === undefined && previewAlive) {
       masks.push({
         x: lastPreviewRect.x - 4,
         y: lastPreviewRect.y - 4,
@@ -2299,7 +2295,7 @@ export function apply(ctx, config) {
           ? `Captured window "${record.title}"${record.process === '' ? '' : ` (${record.process})`} at ${screenX},${screenY} ${screenWidth}x${screenHeight}; image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
           : `Captured monitor ${captured.monitor ?? monitor}: ${screenWidth}x${screenHeight} px screen, image ${captured.imageWidth}x${captured.imageHeight} px (${scale}).`
     const maskNote = windowHandle === undefined && masks.length > 0
-      ? '（画面里的灰色块是本插件自己的停靠面板或截图预览，截图前抹平了；要看那块内容就用 computer_screenshot 的 window 参数单独截它。）'
+      ? '（画面里的灰色块只是本插件刚弹出来的截图预览，截图前抹平了；它几秒后自己收起。要看那块内容，等它收起后再截一次，或用 window 参数单独截那个窗口。）'
       : ''
     const cursor = captured.cursor ?? { x: 0, y: 0 }
     const active = captured.activeWindow ?? { title: '', handle: 0, process: '' }
@@ -2337,6 +2333,7 @@ export function apply(ctx, config) {
       lastPreviewRect = rect.follow === undefined
         ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
         : null
+      lastPreviewAt = lastPreviewRect === null ? 0 : Date.now()
       if (rect !== undefined) {
         presence.preview({
           path: thumb,
@@ -2351,10 +2348,12 @@ export function apply(ctx, config) {
         setTimeout(() => { void rm(thumb, { force: true }).catch(() => { }) }, settings.previewShotMs + 3_000).unref?.()
       } else if (presence.visible) {
         lastPreviewRect = null
+        lastPreviewAt = 0
         presence.action('capture', feedText, thumb)
       } else {
         // Nothing on screen shows the picture: drop it straight away.
         lastPreviewRect = null
+        lastPreviewAt = 0
         void rm(thumb, { force: true }).catch(() => { })
       }
     } catch { /* the feed preview is optional */ }
@@ -3327,6 +3326,16 @@ export function apply(ctx, config) {
         const again = await findControlsByName(handle, wantText, wantRole, spec.exact === true)
         rows = again.rows
         scanned = Math.max(scanned, again.scanned)
+      }
+      // 冷树再给两拍。Chromium（所以每个 Electron 应用，包括 DSH 自己）在窗口刚重建、
+      // 或很长时间没被无障碍访问过时，`find` 只会扫到几十个元素——这时候「找不到」
+      // 是树没建好，不是目标不在。热起来同一窗口能扫到 1600+。只在**没命中且扫到的
+      // 元素很少**时付这最多 400 ms，命中路径一分钱不多花。
+      for (let attempt = 0; attempt < 2 && rows.length === 0 && scanned < 200; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 200))
+        const retry = await findControlsByName(handle, wantText, wantRole, spec.exact === true)
+        rows = retry.rows
+        scanned = Math.max(scanned, retry.scanned)
       }
     }
     if (rows.length === 0) {
