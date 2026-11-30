@@ -19,6 +19,18 @@ $script:paused = $false
 # 的那条请求」不许执行——读类操作（截图、树、窗口）过期执行无害，不拦。
 $script:actingOps = @('click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus', 'dock')
 
+# 当前这条请求的截止时刻（调用方写的 notAfter），0 表示没带。第一级比较在 Invoke-Request，
+# 第二级在真正发输入之前（Assert-RequestFresh）：卡住的地方几乎都在「等到元素 / 等到窗口激活」
+# 这些步骤里，等到之后再比一次，才能拦住「迟到的动作」（Q3-2）。
+$script:requestNotAfter = 0
+
+function Assert-RequestFresh([string]$stage) {
+    if ($null -eq $script:requestNotAfter -or $script:requestNotAfter -le 0) { return }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt $script:requestNotAfter) {
+        throw "EXPIRED: 这条请求在$stage 之前已经超过调用方的超时（它已按失败处理），这一下没有发出去。"
+    }
+}
+
 $script:dshSource = @'
 using System;
 using System.Collections.Generic;
@@ -1527,6 +1539,7 @@ function Invoke-Click($argsIn) {
     if ($null -ne $argsIn.holdMs) { $holdMs = [int]$argsIn.holdMs }
     if ($holdMs -lt 0) { $holdMs = 0 }
 
+    Assert-RequestFresh '按下鼠标'
     [DshWin]::MoveAbs($x, $y) | Out-Null
     Start-Sleep -Milliseconds 25
     if ($button -eq 'move') {
@@ -1569,6 +1582,7 @@ function Invoke-Drag($argsIn) {
     if ($button -eq 'right') { $down = 0x0008; $up = 0x0010 }
     elseif ($button -eq 'middle') { $down = 0x0020; $up = 0x0040 }
 
+    Assert-RequestFresh '拖动'
     [DshWin]::MoveAbs($fromX, $fromY) | Out-Null
     Start-Sleep -Milliseconds 60
     [DshWin]::Button($down)
@@ -1597,6 +1611,7 @@ function Invoke-Scroll($argsIn) {
         [DshWin]::MoveAbs([int]$argsIn.x, [int]$argsIn.y) | Out-Null
         Start-Sleep -Milliseconds 40
     }
+    Assert-RequestFresh '滚动'
     $unit = 120 * $amount
     switch ($direction) {
         'up' { [DshWin]::Wheel($unit) }
@@ -1620,8 +1635,11 @@ function Invoke-Type($argsIn) {
     } else {
         $snapshot = Get-ClipboardSnapshot
     }
+    Assert-RequestFresh '输入文字'
     Set-ClipboardText $text -KeepOutOfHistory
     Start-Sleep -Milliseconds 200
+    # 取快照 / 写剪贴板也可能花掉几秒（原内容是大图），按下 Ctrl+V 之前再比一次。
+    Assert-RequestFresh '粘贴'
     [DshWin]::Key([uint16]17, $false, $false)
     Start-Sleep -Milliseconds 12
     [DshWin]::Key([uint16]86, $false, $false)
@@ -2283,6 +2301,9 @@ function Invoke-UiAct($argsIn) {
 
     $pattern = $null
     $acted = 'none'
+    # 查到元素、核对过快照类型/名字之后，真正下手之前再比一次（Q3-2）：前面这几步可能已经
+    # 花掉几秒（UIA 慢、树大），过了调用方的超时就不该再把动作发出去。
+    Assert-RequestFresh '执行控件操作'
     switch ($action) {
         'invoke' {
             if ($node.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -2752,14 +2773,17 @@ function Invoke-Request($request) {
     # D1：调用方按超时报了失败、这条请求却还排在 helper 的管道里 —— 轮到它时别再执行。
     # 典型现场：上一条输入卡在 UIA 里，Node 20 秒后报失败并派下一条点击；那条点击要等卡住
     # 的那条结束才被读到，模型可能早已换了计划，落地就成了「报失败的动作几十秒后自己发生」。
-    # 调用方每写一行都带 notAfter（写出的时刻 + 它自己的超时）；这里只在真执行前比一次。
-    if ($null -ne $request.notAfter) {
-        $notAfter = [long]$request.notAfter
-        if ($notAfter -gt 0 -and $script:actingOps -contains $op) {
-            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            if ($nowMs -gt $notAfter) {
-                throw "EXPIRED: 这条 $op 请求在队列里等到超过了调用方的超时（它已按失败处理），所以没有执行。"
-            }
+    # 第一级：真执行前比一次，**留 400 ms 余量**——贴着截止时间开始的动作仍会在调用方报失败
+    # 之后落地（Q3-1）。第二级在真正发输入前再比一次，见 Assert-RequestFresh。
+    $script:requestNotAfter = 0
+    if ($null -ne $request.notAfter) { $script:requestNotAfter = [long]$request.notAfter }
+    # `clipboard set` 不是输入，但会改用户的剪贴板，迟到的执行和 D1 要防的是同一类事（S9）。
+    $isActing = ($script:actingOps -contains $op) -or ($op -eq 'clipboard' -and [string]$argsIn.mode -eq 'set')
+    if ($script:requestNotAfter -gt 0 -and $isActing) {
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if ($nowMs -gt ($script:requestNotAfter - 400)) {
+            $script:requestNotAfter = 0
+            throw "EXPIRED: 这条 $op 请求已经贴着（或在队列里等到）调用方的超时，所以没有执行。"
         }
     }
     switch ($op) {
@@ -2913,6 +2937,7 @@ function Invoke-Request($request) {
             $spec = [string]$argsIn.spec
             $repeat = 1
             if ($null -ne $argsIn.repeat) { $repeat = [int]$argsIn.repeat }
+            Assert-RequestFresh '按键'
             Send-KeyPress $spec $repeat
             # Say where the keystroke actually landed: a key that goes to the wrong
             # window otherwise looks like the application ignoring it.
@@ -2926,6 +2951,12 @@ function Invoke-Request($request) {
             }
         }
         'cursor' { return [ordered]@{ x = [DshWin]::CursorX(); y = [DshWin]::CursorY() } }
+        # 前台窗口是谁：只读一次 GetForegroundWindow，比枚举整个窗口表便宜（sequence 收尾用它
+        # 判断「上一张那个窗口还在前台吗」，不在就退回整屏，S7）。
+        'foreground' {
+            $front = [DshWin]::Foreground()
+            return [ordered]@{ handle = $front; title = [DshWin]::WindowTitle($front); process = (Get-ProcessNameForWindow $front) }
+        }
         default { throw "unknown operation '$op'" }
     }
 }

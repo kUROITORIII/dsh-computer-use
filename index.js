@@ -506,7 +506,7 @@ export function apply(ctx, config) {
    */
   let batchDepth = 0
   /** Operations that move the pointer, press keys, or take the foreground. */
-  const ACTING_OPS = new Set(['click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus'])
+  const ACTING_OPS = new Set(['click', 'drag', 'scroll', 'type', 'key', 'uiact', 'focus', 'dock'])
   const PAUSE_ERROR = 'PAUSED: 主人按了暂停键（Ctrl+Alt+Q），现在不接管电脑。停下等他放开，不要重试。'
   /**
    * A refusal the user caused, not a failure of the plugin. It must never be
@@ -4945,12 +4945,27 @@ export function apply(ctx, config) {
         // 优化 4：没指定 capture 的目标时，沿用这个会话最后一张图的目标（窗口），而不是
         // 每次都回整屏——整屏既贵，又和模型手里的窗口图不是同一个坐标系。
         const lastCapture = captures.get(exec.agent?.id ?? '')
-        const followHandle = Number.isInteger(args?.window)
+        let followHandle = Number.isInteger(args?.window)
           ? args.window
           : lastCapture?.kind === 'window' && Number.isInteger(lastCapture.handle)
             ? lastCapture.handle
             : undefined
-        const shot = await captureOnce(exec, { window: followHandle })
+        // S7：菜单、下拉、对话框、确认框都是独立顶层窗口，PrintWindow 截父窗口看不到它们；
+        // 收尾前问一次前台，仍是那个窗口才跟，否则回整屏。窗口被这条 sequence 关掉/最小化时
+        // 截图会失败，也退回整屏重试一次——别只回一行 "final screenshot failed" 没图。
+        if (followHandle !== undefined && !Number.isInteger(args?.window)) {
+          try {
+            const front = await host.request('foreground', {})
+            if (front?.handle !== followHandle) followHandle = undefined
+          } catch { followHandle = undefined }
+        }
+        let shot
+        try {
+          shot = await captureOnce(exec, followHandle === undefined ? {} : { window: followHandle })
+        } catch (error) {
+          if (followHandle === undefined) throw error
+          shot = await captureOnce(exec, {})
+        }
         const summary = [header, ...lines, '', shot.summary].join('\n')
         return shot.image === undefined ? { summary } : { summary, image: shot.image }
       } catch (error) {
