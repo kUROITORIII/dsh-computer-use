@@ -155,8 +155,28 @@ function renderCapture(_args, value) {
   ]
 }
 
-/** File that remembers the size the user dragged the card to. */
-function cardSizePath() {
+/**
+ * 一张图该怎么说「坐标怎么读」。截图、裁剪图（只有变化那块）、zoom 三种形状共用这一句，
+ * 所以「host 说没变、直接沿用上一张记录」那条提前返回也能拼出同样的说明（M3 / Q4）。
+ */
+function mappingTextFor(record) {
+  if (record?.crop !== undefined) {
+    const crop = record.crop
+    return `This image is only the part that changed, at 1:1 with the screen: it covers screen `
+      + `(${crop.x},${crop.y}) to (${crop.x + crop.width - 1},${crop.y + crop.height - 1}). `
+      + `Coordinates are read in this image like in any other picture: (0,0) is the top-left of `
+      + `the changed part, not of the screen.`
+  }
+  const origin = record?.regionOffsetX !== undefined
+    ? 'the zoomed region top-left'
+    : record?.kind === 'window' ? 'the window top-left' : 'the screen top-left'
+  const width = Number.isInteger(record?.imageWidth) ? record.imageWidth : 1
+  const height = Number.isInteger(record?.imageHeight) ? record.imageHeight : 1
+  return `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
+    + `(0,0) is ${origin}, (${width - 1},${height - 1}) its bottom-right.`
+}
+
+/** File that remembers the size the user dragged the card to. */function cardSizePath() {
   const home = process.env.DSH_HOME ?? path.join(homedir(), '.dsh')
   return path.join(home, 'computer-use-card.json')
 }
@@ -265,7 +285,7 @@ export const Config = z.object({
   dockHotkey: textField('', '停靠/悬浮切换热键，留空=关闭'),
   hotkeyMode: z.union(['summon', 'prompt']).default('summon').description('召唤热键只叫起，还是同时发一句话').volatile(),
   hotkeyPrompt: textField('继续', 'hotkeyMode=prompt 时替你发出的那句话'),
-  approval: z.union(APPROVAL_MODES).default('never').description('输入动作要不要先在卡片里问一句（点击 / 拖动 / 滚动 / 输入 / 按键 / UIA / 聚焦 / 停靠都会问；删、发送这类危险动作另有按名字的确认护栏）').volatile(),
+  approval: z.union(APPROVAL_MODES).default('never').description('输入动作要不要先在卡片里问一句（点击 / 拖动 / 滚动 / 输入 / 按键 / UIA / 聚焦都会问；删、发送这类危险动作另有按名字的确认护栏）').volatile(),
   activateBeforeActing: boolField(true, '动作前把目标窗口提到前台'),
   clickPreview: boolField(true, '旧键：等价于 effectClickPoint'),
   previewMs: numberField(260, '落点光圈停留时间（毫秒）'),
@@ -2136,7 +2156,9 @@ export function apply(ctx, config) {
     // 裁剪的底图必须是「这个会话手里那张」。host 的像素缓存是全机唯一的，另一个会话
     // 截过之后，拿它的缓存裁一块交给我，等于给我一张我从没见过的碎片。
     const previousCapture = captures.get(exec.agent?.id ?? '')
-    const cropBase = changeRect && typeof previousCapture?.captureId === 'string'
+    // cropBase 现在总是带上（S8）：裁剪和「没变」两条路都靠它确认 host 缓存里的那帧正是
+    // 这个会话手里这张，不会拿别的会话的缓存裁一块或说「没变」。
+    const cropBase = typeof previousCapture?.captureId === 'string'
       ? { cropBase: previousCapture.captureId }
       : {}
     const needSkip = settings.dedupeShots && region === undefined
@@ -2158,21 +2180,28 @@ export function apply(ctx, config) {
         : { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true, ...cropBase } : {} }
     const shotOp = region !== undefined ? 'zoomshot' : windowHandle === undefined ? 'screenshot' : 'windowshot'
     try {
-      captured = await host.request(shotOp, needSkip ? { ...shotArgs, skipUnchanged: true } : shotArgs)
-      // host 的像素缓存是全机唯一的一张；它说「没变」时可能比的是别的会话截图，那就不是
-      // 「模型手里这张还新」——只有 captureId 正是这个会话上一张时才认，否则重拍一张真图。
-      const hostKeptMatches = captured?.unchanged === true
-        && previousCapture !== undefined
-        && typeof captured.captureId === 'string'
-        && previousCapture.captureId === captured.captureId
-        && previousCapture.imageWidth === captured.imageWidth
-        && previousCapture.imageHeight === captured.imageHeight
-        && (previousCapture.handle ?? null) === (windowHandle !== undefined ? windowHandle : null)
-        && (previousCapture.monitor ?? null) === (windowHandle !== undefined ? null : monitor)
-      if (captured?.unchanged === true && !hostKeptMatches) {
-        captured = await host.request(shotOp, shotArgs)
+      captured = await host.request(shotOp, needSkip ? { ...shotArgs, skipUnchanged: true, ...cropBase } : shotArgs)
+      // host 的像素缓存是全机唯一的一张；它说「没变」时只有 captureId 正是这个会话上一张
+      // 才算数。算数就提前返回（M3 / Q4：不再流入造 record、比 keptMatches 的主路径，
+      // 那条路径上 zoom 整窗 + 窗口截图的形状会一直落到「再截一次」）；不算数就重拍真图。
+      if (captured?.unchanged === true && typeof captured.captureId === 'string'
+        && previousCapture !== undefined && previousCapture.captureId === captured.captureId) {
+        const kept = previousCapture
+        kept.shotAt = Date.now()
+        kept.at = Date.now()
+        presence.action('capture', '画面没有变化（未附新图）')
+        setFailures(exec, 0)
+        return {
+          record: kept,
+          unchanged: true,
+          summary: [
+            `No change: every pixel matches the previous capture of the same target (image ${kept.imageWidth}x${kept.imageHeight}).`,
+            `No new image is attached — the one you already have is still current, so ${mappingTextFor(kept)}`,
+          ].join('\n'),
+        }
       }
-      bytes = captured?.unchanged === true ? undefined : await readFile(file)
+      if (captured?.unchanged === true) captured = await host.request(shotOp, shotArgs)
+      bytes = await readFile(file)
     } finally {
       // With `keepShots > 0` the file stays: the user asked to be able to open
       // exactly what the agent saw. Pruning keeps the folder bounded.
@@ -2266,14 +2295,8 @@ export function apply(ctx, config) {
     // 1.5% of a 900 px picture is 13 px — enough to land on the neighbouring row.
     const factor = ratio === 1 ? '' : `, image→screen ×${(1 / ratio).toFixed(4)}`
     const scale = ratio === 1 ? 'unscaled' : `downscaled to ${Math.round(ratio * 100)}%${factor}`
-    const mapping = crop !== undefined
-      ? `This image is only the part that changed, at 1:1 with the screen: it covers screen `
-        + `(${crop.x},${crop.y}) to (${crop.x + crop.width - 1},${crop.y + crop.height - 1}). `
-        + `Coordinates are read in this image like in any other picture: (0,0) is the top-left of `
-        + `the changed part, not of the screen.`
-      : `computer_click, computer_drag, and computer_scroll read coordinates in this image: `
-        + `(0,0) is ${isRegion ? 'the zoomed region top-left' : isWindow ? 'the window top-left' : 'the screen top-left'}, `
-        + `(${captured.imageWidth - 1},${captured.imageHeight - 1}) its bottom-right.`
+    // 「坐标怎么读」只有一处说明，正常返回和「没变」的提前返回用的是同一段（mappingTextFor）。
+    const mapping = mappingTextFor(record)
     // Dedupe is only safe when the picture the model already holds is the SAME target
     // as this one. It used to compare "agent + target + region" for the hash but then
     // hand back whatever this agent captured last: zoom A -> full screen -> zoom A
@@ -2316,10 +2339,10 @@ export function apply(ctx, config) {
         ].join('\n'),
       }
     }
+    // 按现在的两条路径走不到这里（host 说「没变」且 captureId 对得上时已在上面提前返回；
+    // 对不上时重拍过真图，bytes 一定有值）。留着只为不把 undefined 当图片存进去。
     if (bytes === undefined) {
-      // 到不了这里：host 说「没变」但缓存不是这个会话那张时，上面已经重拍过一张真的。
-      // 真到了说明那条判定漏了一种形状，宁可报错，也不要拿 undefined 去存图。
-      throw new Error('截图没有拿到图像数据（host 报「画面没变」，但这个会话手里没有同一张图）——再截一次。')
+      throw new Error('截图没有拿到图像数据（host 与本地记录不一致）——重新截一张。')
     }
     const ref = await attachments.saveImage({ data: bytes, mediaType: 'image/png', name: 'capture.png' })
     lastShotHash.set(targetKey, hash)
@@ -2618,48 +2641,56 @@ export function apply(ctx, config) {
       // D5: the helper handles one request at a time, so a single 120 s wait used to hold the
       // whole queue — the next turn's first screenshot timed out behind it. Split the wait into
       // ≤ WAIT_CHUNK_MS slices; between slices the helper is free to answer other requests.
-      // `resume` carries the previous frame across the boundary, so change / same / stable keep
-      // their meaning (stable still needs two unchanged comparisons in a row).
+      // The budget is wall clock, not host elapsedMs (Q2): timeoutMs is what we promised the
+      // caller, and queueing plus the gaps between slices are exactly what D5 adds.
+      // `waitId` keeps two sessions from resuming each other's frame (S4).
       const WAIT_CHUNK_MS = 800
+      const waitId = `w${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       const waitStartedAt = Date.now()
       let result
-      let waitedMs = 0
       let resume = false
-      while (waitedMs < timeoutMs) {
-        const slice = Math.min(timeoutMs - waitedMs, WAIT_CHUNK_MS)
-        const chunkPayload = { ...payload, timeoutMs: slice }
+      while (Date.now() - waitStartedAt < timeoutMs) {
+        const left = timeoutMs - (Date.now() - waitStartedAt)
+        // 最后不足一个 host 最小片（500 ms）时干脆收尾：发出去只会被抬到 500，白多等（S6）。
+        if (left < 500) break
+        const slice = Math.min(left, WAIT_CHUNK_MS)
+        const chunkPayload = { ...payload, timeoutMs: slice, waitId }
         if (resume) chunkPayload.resume = true
         let chunk
         try {
           chunk = await host.request('wait', chunkPayload, slice + 5_000)
         } catch (error) {
           const text = String(error?.message ?? '')
+          // 这一片被别的请求挤到超时，不是「画面一直在变」（S5）：当作这片没有结果，继续
+          // 等到墙上时钟用完；真用完再按超时报。
           if (/did not answer|timed out|timeout/u.test(text)) {
-            // "The helper did not answer" reads like a crash. It is not: the wait ran
-            // out while the screen kept changing, which is a different thing to do.
-            throw new Error(
-              `等待超时：${Math.round(timeoutMs / 1000)} 秒内画面没有${mode === 'pixel' ? '到指定状态' : '稳定下来'}。`
-              + '这不是插件坏了，是新界面一直在变（加载、动画、光标闪烁）。先截图看看它在忙什么，或把 timeoutMs 调大。',
-            )
+            resume = true
+            await new Promise(resolve => setTimeout(resolve, 30))
+            continue
           }
           throw error
         }
-        waitedMs += Number.isFinite(chunk?.elapsedMs) ? chunk.elapsedMs : slice
         result = chunk
         if (chunk?.timedOut !== true) break
         resume = true
         await new Promise(resolve => setTimeout(resolve, 30))
       }
-      if (result === undefined) result = { timedOut: true, diff: 1 }
+      if (result === undefined || result.timedOut === true) {
+        const elapsedSoFar = Math.round((Date.now() - waitStartedAt) / 100) / 10
+        if (mode === 'pixel') {
+          return {
+            summary: `等了 ${elapsedSoFar} 秒，这块区域没有${payload.mode === 'same' ? '稳定下来' : '发生变化'}`
+              + `（最后差异 ${result?.diff ?? 1}）。`,
+          }
+        }
+        return {
+          summary: `等了 ${elapsedSoFar} 秒，画面一直在变（最后差异 ${result?.diff ?? 1}），可能还在加载或动画里。`
+            + '先截图看看它在忙什么，或把 timeoutMs 调大。',
+        }
+      }
       const elapsed = Math.round((Date.now() - waitStartedAt) / 100) / 10
       if (mode === 'pixel') {
-        if (result.timedOut === true) {
-          return { summary: `等了 ${elapsed} 秒，这块区域没有${payload.mode === 'same' ? '稳定下来' : '发生变化'}（最后差异 ${result.diff}）。` }
-        }
         return { summary: `这块区域${payload.mode === 'same' ? '已经稳定' : '发生了变化'}，用时 ${elapsed} 秒（差异 ${result.diff}）。` }
-      }
-      if (result.timedOut === true) {
-        return { summary: `等了 ${elapsed} 秒，画面一直在变（最后差异 ${result.diff}），可能还在加载或动画里。` }
       }
       return { summary: `画面已经稳定，用时 ${elapsed} 秒（差异 ${result.diff}）。可以继续下一步了。` }
     },

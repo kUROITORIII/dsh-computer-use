@@ -570,8 +570,12 @@ function Set-ClipboardText([string]$text, [switch]$KeepOutOfHistory) {
             # 有一半靠这里：进剪贴板的那一刻就声明别记，而不是等 1.2 秒后还原。
             $data = New-Object System.Windows.Forms.DataObject
             $data.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $false, $text)
+            # 约定是「放一个 DWORD 0」，不是「放一个 0」。装箱的 Int32 会被 WinForms 当成未知格式
+            # 走 BinaryFormatter，剪贴板上落的是 70 字节序列化块（按 DWORD 读成 4255033238，等于
+            # 「没说不许」）——M1。只有 4 字节 0 的 MemoryStream 才渲染成 00 00 00 00。
+            $zeroBytes = [BitConverter]::GetBytes([int]0)
             foreach ($fmt in @('CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard', 'ExcludeClipboardContentFromMonitorProcessing')) {
-                try { $data.SetData($fmt, $false, [int]0) } catch { }
+                try { $data.SetData($fmt, $false, (New-Object System.IO.MemoryStream (,$zeroBytes))) } catch { }
             }
             [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
             return
@@ -590,12 +594,19 @@ function Get-ClipboardTextSafe() {
     return $null
 }
 
-# 剪贴板当前内容的整份快照（含非文字格式）：原内容是图片 / 文件 / 富文本时，靠它还原。
+# 剪贴板当前内容的快照：原内容是图片 / 文件 / 富文本时，靠它还原；原来只是文字就只记文字。
 # 以前只看文字 —— 原内容不是文字时当作「没有原内容」，打完字什么都不还，那段字就留在
-# 剪贴板里（E5）。这里把每种格式都取值复制进自己的 DataObject，60 ms 内读不到就跳过那种格式。
+# 剪贴板里（E5）。
+# 有文字就**不再**逐格式复制（S1）：还原时本来也只还文字，而延迟渲染的来源（Excel 一大片、
+# Word、截图工具的 4K 位图）每读一种格式都要让源程序现场渲染，几十毫秒到几秒，源程序没响应
+# 时整个 helper 会卡在每次 type 之前。
 function Get-ClipboardSnapshot() {
     $empty = @{ text = $null; data = $null; formats = 0 }
     try {
+        if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+            $textOnly = [string][System.Windows.Forms.Clipboard]::GetText()
+            if (-not [string]::IsNullOrEmpty($textOnly)) { return @{ text = $textOnly; data = $null; formats = 0 } }
+        }
         $source = [System.Windows.Forms.Clipboard]::GetDataObject()
         if ($null -eq $source) { return $empty }
         $formats = @($source.GetFormats($false))
@@ -2437,20 +2448,23 @@ function Invoke-Wait($argsIn) {
     $threshold = 0.01
     if ($null -ne $argsIn.threshold) { $threshold = [Math]::Min([Math]::Max([double]$argsIn.threshold, 0.0001), 1.0) }
 
-    # D5：helper 是单线程逐条处理请求，一次 wait 挂满 120 秒就等于替所有会话把队列堵死
-    # （下一回合第一张截图会直接超时）。调用方把整段等拆成 ≤800 ms 的分片，这里支持
-    # `resume:true` 接着上一片继续：把上一片的最后一帧当参照、stable 的连续命中数也带过来，
-    # 所以 change / same / stable 的判定语义不变，只是中间能插进别的请求。
+    # D5：helper 单线程逐条处理，一次 wait 挂满 120 秒会把队列堵死（下一回合第一张截图会超时）。
+    # 调用方按 ≤800 ms 分片，每片带同一个 `waitId` + `resume:true`；这里把上一片的最后一帧、
+    # stable 连续命中数、**以及上一帧的采样时刻**带过来。采样节奏必须跨片保持 intervalMs：
+    # 否则片尾与片头两次比较会挤到几十毫秒内，intervalMs=2000 也会 0.87 秒就判「稳定」（M2）。
     $previous = $null
     $stableHits = 0
+    $lastSampleAt = $null
+    $waitId = [string]$argsIn.waitId
     if ($argsIn.resume -eq $true -and $null -ne $script:waitResume) {
         $saved = $script:waitResume
-        # 只在 3 秒内、同一块区域、同一模式时才接上：太旧的一帧比出来的「变了」是假的。
         $sameRegion = ($saved.mode -eq $mode) -and ($saved.x -eq $region.x) -and ($saved.y -eq $region.y) -and ($saved.width -eq $region.width) -and ($saved.height -eq $region.height)
-        $fresh = ([DateTime]::UtcNow - $saved.at).TotalMilliseconds -lt 3000
-        if ($sameRegion -and $fresh) {
+        # 归属：两个会话在相近时刻等同一块区域时，不能接对方的帧（S4）。没带 waitId 的旧调用照旧按区域接。
+        $sameWait = [string]::IsNullOrEmpty($waitId) -or ([string]$saved.waitId -eq $waitId)
+        if ($sameRegion -and $sameWait) {
             $previous = $saved.previous
             $stableHits = [int]$saved.stableHits
+            $lastSampleAt = $saved.at
         }
     }
     # 「这一片是不是接着上一片比的」：出结果时带回去，验收时一眼能看出 resume 真的接上了。
@@ -2461,7 +2475,24 @@ function Invoke-Wait($argsIn) {
     $lastDiff = 1.0
     $result = $null
     while ($true) {
+        # 采样节奏（M2）：距上一帧不足 intervalMs 就先睡够；这一片剩余时间不够睡满一个间隔，
+        # 就不采那一帧、按超时收尾——宁可少采一次，也不能把两次比较挤在几十毫秒内。
+        if ($null -ne $lastSampleAt) {
+            $dueMs = $intervalMs - ([DateTime]::UtcNow - [DateTime]$lastSampleAt).TotalMilliseconds
+            if ($dueMs -gt 0) {
+                $leftMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
+                # 这一片剩下的时间连「接近一个完整间隔」（≥90%）都放不下，就不采这一帧，
+                # 按超时收尾——这是防 M2 的关键：分片边界不能把两次比较挤到几十毫秒内。
+                # 放得下 90% 的那种情况是「最后一次采样正好落在截止点」，和拆片前一致。
+                if ($leftMs -lt ($dueMs * 0.9)) {
+                    $result = [ordered]@{ stable = $false; changed = ($lastDiff -ge $threshold); timedOut = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    break
+                }
+                Start-Sleep -Milliseconds ([int][Math]::Ceiling([Math]::Min($dueMs, $leftMs)))
+            }
+        }
         $signature = Get-FrameSignature $region.x $region.y $region.width $region.height
+        $lastSampleAt = [DateTime]::UtcNow
         if ($null -ne $previous) {
             $lastDiff = Compare-Signature $previous $signature $tolerance
             if ($mode -eq 'change') {
@@ -2483,17 +2514,16 @@ function Invoke-Wait($argsIn) {
             }
         }
         $previous = $signature
-        $remainingMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
-        if ($remainingMs -le 0) {
+        if ([DateTime]::UtcNow -gt $deadline) {
             $result = [ordered]@{ stable = $false; changed = ($lastDiff -ge $threshold); timedOut = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
             break
         }
-        Start-Sleep -Milliseconds ([int][Math]::Min($intervalMs, $remainingMs))
     }
     $result['resumed'] = $resumedFromPrevious
     $script:waitResume = [ordered]@{
+        waitId = $waitId
         mode = $mode; x = $region.x; y = $region.y; width = $region.width; height = $region.height
-        previous = $previous; stableHits = $stableHits; at = [DateTime]::UtcNow
+        previous = $previous; stableHits = $stableHits; at = $lastSampleAt
     }
     return $result
 }
