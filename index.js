@@ -3382,6 +3382,44 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 这一次动作到底作用在哪个窗口：显式给的 `window`，否则就是最近那张窗口图的句柄。
+   * 拿不到（截的是整屏）就没有窗口可核，返回 undefined。
+   */
+  function actingHandle(exec, args) {
+    if (Number.isInteger(args?.window) && args.window > 0) return args.window
+    const capture = captures.get(exec.agent?.id ?? '')
+    return capture?.kind === 'window' && Number.isInteger(capture.handle) ? capture.handle : undefined
+  }
+
+  /**
+   * 按下去之前的最后一道核对：目标窗口是不是真的在最前。
+   *
+   * Windows 会拒绝别处发来的 SetForegroundWindow（用户在点别的窗口、或窗口不是本进程
+   * 创建的），这时指针和点击会落到盖在上面的那个窗口里——2026-11-30 有过一次实例：
+   * 报「点击成功、落点 (424,798)」，实际落点是 (640,336)、命中 `Claude` 的对话区。
+   * 这里读一次前台窗口，不一致就拒点；给 120 ms 再读一次，避免刚 align 完读早了。
+   */
+  async function foregroundRefusal(exec, handle) {
+    if (!Number.isInteger(handle) || handle <= 0) return undefined
+    const readActive = async () => {
+      try {
+        const listing = await host.request('windows', {})
+        const active = (listing?.windows ?? []).find(window => window.active === true)
+        return Number.isInteger(active?.handle) ? active : undefined
+      } catch {
+        return undefined
+      }
+    }
+    const first = await readActive()
+    if (first === undefined || Number(first.handle) === Number(handle)) return undefined
+    await new Promise(resolve => setTimeout(resolve, 120))
+    const again = await readActive()
+    if (again === undefined || Number(again.handle) === Number(handle)) return undefined
+    return `目标窗口 ${handle} 不在最前（前台是 ${again.handle}「${again.title ?? ''}」）——没有点，这一下会落到`
+      + '盖在上面的那个窗口里。先把目标窗口切到前台（computer_focus_window），或把挡着它的窗口收起来再点。'
+  }
+
+  /**
    * The window a poll should look at: the one it was told about, else the captured
    * window, else the one in front. `wait` and `expect` share it so they cannot
    * disagree about "which window is the subject".
@@ -3836,6 +3874,16 @@ export function apply(ctx, config) {
       let input = {}
       /** 瞄准点下命中的元素名：纯坐标点击没有 target/anchor 时，护栏只剩这一条线索。 */
       let aimedName = ''
+      /**
+       * 落点探测的结果，三条路（target / anchor / 坐标）共用。
+       *
+       * 0.30.33 把它声明在了纯坐标那一支里面，于是 target / anchor 走到下面的
+       * 遮挡判断时会抛 `aimedHit is not defined`——按名字点的两条路直接不可用。
+       * 它必须活在整个 perform 的作用域里。
+       */
+      let aimedHit
+      let aimedRect
+      let aimedKind = ''
       /** Chromium 的无障碍树刚启动时是冷的：命中会返回盖满窗口的容器。 */
       let treeLooksCold = false
       if (targetSpec !== undefined) {
@@ -3884,9 +3932,6 @@ export function apply(ctx, config) {
         // Snapping is skipped for "move": that call is meant to preview a point.
         // 落点探测放在吸附开关外面：护栏（名字过词表）和「这一点压着什么」都靠它，
         // 0.30.32 之前整段在 if (clickSnap) 里，关掉吸附后纯坐标点击就没有护栏了。
-        let aimedHit
-        let aimedRect
-        let aimedKind = ''
         if (args.button !== 'move') {
           // Remember what sits under the aimed point first: that is the caller's
           // intent, and it is the only honest basis for judging a snap afterwards.
@@ -3966,6 +4011,14 @@ export function apply(ctx, config) {
           }
         }
       }
+      // target / anchor 的落点不是从图上量的，但护栏和「有没有被盖住」同样得知道这一点
+      // 上压着什么——坐标那条路上面已经探过，这里只给另外两条路补一次。
+      if (args.button !== 'move' && aimedHit === undefined) {
+        aimedHit = await probeHit(mapped.screenX, mapped.screenY, true)
+        aimedRect = hitRect(aimedHit)
+        aimedKind = String(aimedHit?.controlType ?? '')
+        aimedName = guardLabel(aimedHit)
+      }
       // 危险动作要第二个来源的确认：名字里带"删除/覆盖/发送"这一类词时，没 confirm 就不点。
       // 只用在 click 上（键盘不动），名单短，宁可漏不可滥——一直弹的护栏会被第一个遇到它的人关掉。
       if (args.button !== 'move' && args.confirm !== 'yes') {
@@ -3994,6 +4047,11 @@ export function apply(ctx, config) {
             + '它不在目标矩形里——目标被盖住、或者已经被滚出可视区。先截一张图看清楚；'
             + '要点的东西真不在原位的话，先把它滚回可见位置再点。')
         }
+      }
+      if (args.button !== 'move') {
+        // 目标窗口不在最前：这一下会落到盖在上面的窗口里，宁可拒一次。
+        const refusal = await foregroundRefusal(exec, actingHandle(exec, args))
+        if (refusal !== undefined) throw new Error(refusal)
       }
       if (args.button === 'move') {
         await host.request('click', { x: mapped.screenX, y: mapped.screenY, button: 'move' })
@@ -4150,6 +4208,11 @@ export function apply(ctx, config) {
       if (args.allow_stale === true && from.ageMs > settings.coordinateTtlMs) {
         await verifyStalePoint(exec, from.screenX, from.screenY)
       }
+      // 同理：目标窗口不在最前时，这一拖会拖到盖在上面的窗口里。
+      {
+        const refusal = await foregroundRefusal(exec, actingHandle(exec, args))
+        if (refusal !== undefined) throw new Error(refusal)
+      }
       const button = ['left', 'right', 'middle'].includes(args.button) ? args.button : 'left'
       await previewPoint(from.screenX, from.screenY)
       const panel = panelToAvoid(exec)
@@ -4204,6 +4267,10 @@ export function apply(ctx, config) {
         // 滚轮的落点同样要核对：界面变了就滚到了别处，'滚一下看看'会变成滚错面板。
         if (args.allow_stale === true && mapped.ageMs > settings.coordinateTtlMs) {
           await verifyStalePoint(exec, mapped.screenX, mapped.screenY)
+        }
+        {
+          const refusal = await foregroundRefusal(exec, actingHandle(exec, args))
+          if (refusal !== undefined) throw new Error(refusal)
         }
         payload.x = mapped.screenX
         payload.y = mapped.screenY
