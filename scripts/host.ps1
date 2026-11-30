@@ -553,11 +553,23 @@ function Send-KeyPress([string]$spec, [int]$repeat = 1) {
     }
 }
 
-function Set-ClipboardText([string]$text) {
+function Set-ClipboardText([string]$text, [switch]$KeepOutOfHistory) {
     $attempt = 0
     while ($attempt -lt 6) {
         try {
-            [System.Windows.Forms.Clipboard]::SetText($text)
+            if (-not $KeepOutOfHistory) {
+                [System.Windows.Forms.Clipboard]::SetText($text)
+                return
+            }
+            # 机器打进去的字不该占用户的历史：Win10 1809+ 认这三个格式（密码管理器用的就是
+            # 它们），老系统不认也无害，只是那段字照样会进 Win+V。E5 的「打字留在历史里」
+            # 有一半靠这里：进剪贴板的那一刻就声明别记，而不是等 1.2 秒后还原。
+            $data = New-Object System.Windows.Forms.DataObject
+            $data.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $false, $text)
+            foreach ($fmt in @('CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard', 'ExcludeClipboardContentFromMonitorProcessing')) {
+                try { $data.SetData($fmt, $false, [int]0) } catch { }
+            }
+            [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
             return
         } catch {
             $attempt++
@@ -572,6 +584,45 @@ function Get-ClipboardTextSafe() {
         if ([System.Windows.Forms.Clipboard]::ContainsText()) { return [System.Windows.Forms.Clipboard]::GetText() }
     } catch { }
     return $null
+}
+
+# 剪贴板当前内容的整份快照（含非文字格式）：原内容是图片 / 文件 / 富文本时，靠它还原。
+# 以前只看文字 —— 原内容不是文字时当作「没有原内容」，打完字什么都不还，那段字就留在
+# 剪贴板里（E5）。这里把每种格式都取值复制进自己的 DataObject，60 ms 内读不到就跳过那种格式。
+function Get-ClipboardSnapshot() {
+    $empty = @{ text = $null; data = $null; formats = 0 }
+    try {
+        $source = [System.Windows.Forms.Clipboard]::GetDataObject()
+        if ($null -eq $source) { return $empty }
+        $formats = @($source.GetFormats($false))
+        if ($formats.Count -eq 0) { return $empty }
+        $text = $null
+        try {
+            if ($source.GetDataPresent([System.Windows.Forms.DataFormats]::UnicodeText, $false)) {
+                $text = [string]$source.GetData([System.Windows.Forms.DataFormats]::UnicodeText, $false)
+            }
+        } catch { }
+        $copy = New-Object System.Windows.Forms.DataObject
+        $kept = 0
+        foreach ($fmt in $formats) {
+            try {
+                $value = $source.GetData($fmt, $false)
+                if ($null -ne $value) { $copy.SetData($fmt, $false, $value); $kept = $kept + 1 }
+            } catch { }
+        }
+        if ($kept -gt 0) { return @{ text = $text; data = $copy; formats = $kept } }
+        return @{ text = $text; data = $null; formats = 0 }
+    } catch { return $empty }
+}
+
+# 把快照还回去：有文字就还文字；只有别的格式就整份 SetDataObject；原来就是空的就清空，
+# 别把那句「打进去的字」当成用户的新剪贴板内容留下。
+function Restore-ClipboardSnapshot($snapshot) {
+    try {
+        if ($null -ne $snapshot.text) { Set-ClipboardText ([string]$snapshot.text); return }
+        if ($null -ne $snapshot.data) { [System.Windows.Forms.Clipboard]::SetDataObject($snapshot.data, $true); return }
+        [System.Windows.Forms.Clipboard]::Clear()
+    } catch { }
 }
 
 function Get-Monitors {
@@ -1549,12 +1600,12 @@ function Invoke-Type($argsIn) {
     # 上一次输入的恢复还挂着时，剪贴板里是我们自己上次打的字，不是用户的东西：
     # 用户原来的内容接着往下带，否则连打两次就把它弄丢了。
     if ($null -ne $script:clipRestore) {
-        $previous = $script:clipRestore.previous
+        $snapshot = $script:clipRestore.snapshot
         $script:clipRestore = $null
     } else {
-        $previous = Get-ClipboardTextSafe
+        $snapshot = Get-ClipboardSnapshot
     }
-    Set-ClipboardText $text
+    Set-ClipboardText $text -KeepOutOfHistory
     Start-Sleep -Milliseconds 200
     [DshWin]::Key([uint16]17, $false, $false)
     Start-Sleep -Milliseconds 12
@@ -1575,8 +1626,12 @@ function Invoke-Type($argsIn) {
     # Ctrl+V slowly would otherwise paste the restored (stale) clipboard.
     # 「晚一点」不再是在这里睡 1200 ms（那期间整个 helper 什么都干不了）：记下一笔，
     # 到点由主循环在空闲时恢复；下一条请求先到的话，见 Complete-ClipboardRestore。
-    if ($null -ne $previous -and $previous -ne $text) {
-        $script:clipRestore = @{ text = $text; previous = $previous; due = [DateTime]::UtcNow.AddMilliseconds(1200) }
+    # 原内容就是同一段字时不用还（剪贴板里已经是我们打的那段，内容相同）。其余都要记一笔：
+    # 原内容是空的、或不是文字（图片 / 文件 / 富文本），正是以前被漏掉的两支。
+    $needsRestore = $true
+    if ($null -ne $snapshot.text -and $snapshot.text -ceq $text) { $needsRestore = $false }
+    if ($needsRestore) {
+        $script:clipRestore = @{ text = $text; snapshot = $snapshot; due = [DateTime]::UtcNow.AddMilliseconds(1200) }
     }
     return [ordered]@{ acted = 'type'; characters = $text.Length; submitted = ($argsIn.submit -eq $true) }
 }
@@ -1585,6 +1640,7 @@ function Invoke-Type($argsIn) {
 # 剪贴板、或要按键——可能就是 Ctrl+V——时用）；否则没到点就先不动。
 # 只有剪贴板里仍是我们放的那段字才还，别人已经换过内容就不碰。
 $script:clipRestore = $null
+$script:waitResume = $null
 function Complete-ClipboardRestore([bool]$waitForDue) {
     $pending = $script:clipRestore
     if ($null -eq $pending) { return }
@@ -1595,7 +1651,9 @@ function Complete-ClipboardRestore([bool]$waitForDue) {
     }
     $script:clipRestore = $null
     try {
-        if ((Get-ClipboardTextSafe) -eq $pending.text) { Set-ClipboardText $pending.previous }
+        $current = Get-ClipboardTextSafe
+        # 只有剪贴板里仍是我们放的那段字才还；别人已经换过内容（文字、图片、文件都可能）就不碰。
+        if ($null -ne $current -and $current -ceq $pending.text) { Restore-ClipboardSnapshot $pending.snapshot }
     } catch { }
 }
 
@@ -2375,36 +2433,65 @@ function Invoke-Wait($argsIn) {
     $threshold = 0.01
     if ($null -ne $argsIn.threshold) { $threshold = [Math]::Min([Math]::Max([double]$argsIn.threshold, 0.0001), 1.0) }
 
-    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
-    $started = [DateTime]::UtcNow
+    # D5：helper 是单线程逐条处理请求，一次 wait 挂满 120 秒就等于替所有会话把队列堵死
+    # （下一回合第一张截图会直接超时）。调用方把整段等拆成 ≤800 ms 的分片，这里支持
+    # `resume:true` 接着上一片继续：把上一片的最后一帧当参照、stable 的连续命中数也带过来，
+    # 所以 change / same / stable 的判定语义不变，只是中间能插进别的请求。
     $previous = $null
     $stableHits = 0
+    if ($argsIn.resume -eq $true -and $null -ne $script:waitResume) {
+        $saved = $script:waitResume
+        # 只在 3 秒内、同一块区域、同一模式时才接上：太旧的一帧比出来的「变了」是假的。
+        $sameRegion = ($saved.mode -eq $mode) -and ($saved.x -eq $region.x) -and ($saved.y -eq $region.y) -and ($saved.width -eq $region.width) -and ($saved.height -eq $region.height)
+        $fresh = ([DateTime]::UtcNow - $saved.at).TotalMilliseconds -lt 3000
+        if ($sameRegion -and $fresh) {
+            $previous = $saved.previous
+            $stableHits = [int]$saved.stableHits
+        }
+    }
+    # 「这一片是不是接着上一片比的」：出结果时带回去，验收时一眼能看出 resume 真的接上了。
+    $resumedFromPrevious = ($null -ne $previous)
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    $started = [DateTime]::UtcNow
     $lastDiff = 1.0
+    $result = $null
     while ($true) {
         $signature = Get-FrameSignature $region.x $region.y $region.width $region.height
         if ($null -ne $previous) {
             $lastDiff = Compare-Signature $previous $signature $tolerance
             if ($mode -eq 'change') {
                 if ($lastDiff -ge $threshold) {
-                    return [ordered]@{ stable = $false; changed = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    $result = [ordered]@{ stable = $false; changed = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    break
                 }
             } elseif ($mode -eq 'same') {
                 if ($lastDiff -le $threshold) {
-                    return [ordered]@{ stable = $true; changed = $false; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    $result = [ordered]@{ stable = $true; changed = $false; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    break
                 }
             } else {
                 if ($lastDiff -le $threshold) { $stableHits = $stableHits + 1 } else { $stableHits = 0 }
                 if ($stableHits -ge 2) {
-                    return [ordered]@{ stable = $true; changed = $false; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    $result = [ordered]@{ stable = $true; changed = $false; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+                    break
                 }
             }
         }
         $previous = $signature
-        if ([DateTime]::UtcNow -gt $deadline) {
-            return [ordered]@{ stable = $false; changed = ($lastDiff -ge $threshold); timedOut = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+        $remainingMs = ($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remainingMs -le 0) {
+            $result = [ordered]@{ stable = $false; changed = ($lastDiff -ge $threshold); timedOut = $true; diff = [Math]::Round($lastDiff, 4); elapsedMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds; region = $region }
+            break
         }
-        Start-Sleep -Milliseconds $intervalMs
+        Start-Sleep -Milliseconds ([int][Math]::Min($intervalMs, $remainingMs))
     }
+    $result['resumed'] = $resumedFromPrevious
+    $script:waitResume = [ordered]@{
+        mode = $mode; x = $region.x; y = $region.y; width = $region.width; height = $region.height
+        previous = $previous; stableHits = $stableHits; at = [DateTime]::UtcNow
+    }
+    return $result
 }
 
 function Invoke-Dock($argsIn) {

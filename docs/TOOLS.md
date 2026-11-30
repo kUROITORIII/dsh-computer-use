@@ -18,7 +18,7 @@
 | `computer_zoom` | 只放大一块区域，返回原生分辨率；放大后的图就是下一次点击的坐标系 | `x/y/width/height`、`window`、`space` | 与面积成正比（834×111 ≈ 100 token） | 可用 |
 | `computer_monitors` | 列出显示器：序号、是否主屏、屏幕范围 | — | 极小 | 可用 |
 | `computer_windows` | 列出可见顶层窗口：句柄、标题、进程、范围 | — | 每窗一行 | 可用 |
-| `computer_wait` | 等界面稳定，而不是截图轮询：`element` 等控件出现/消失、`stable` 等画面不再变、`pixel` 等某区域变/不变 | `mode`、`name`、`state`、`x/y/width/height`、`timeoutMs`、`threshold` | 成功时几乎免费 | 可用 |
+| `computer_wait` | 等界面稳定，而不是截图轮询：`element` 等控件出现/消失、`stable` 等画面不再变、`pixel` 等某区域变/不变。0.30.38 起整段等拆成 ≤800 ms 一片执行、片间让出，长等待不再把 helper 队列占死（别的会话截图不会被它堵到超时） | `mode`、`name`、`state`、`x/y/width/height`、`timeoutMs`、`threshold` | 成功时几乎免费 | 可用 |
 
 > 观察顺序的经验值：`look` → 控件少于 `uiaMinControls`（3）个或完全没有 → `ocr` → 读出的行少于 `ocrFallbackLines`（6）→ 才 `screenshot`。
 
@@ -42,7 +42,7 @@ DSH 里端到端也是同一组数：整帧 1596×931 → 悬停后回 `1276×70
 | `computer_click` | 移动指针并点击；`button: move` 只移动不按。**小控件、重复控件用 `target` 或 `anchor`**，不要用坐标 | `x, y`、`target`（`{text/role/path/window}`，按控件名点它的中心）、`anchor`（该行的文字）、`dx/dy`（相对文字**中心**/垂直中心的偏移）、`match`、`button`、`clicks`、`space`、`allow_stale` | 坐标空间写错会**被拒绝**（越界不夹取）；超过 `coordinateTtlMs`（默认 15 s）的图会被拒绝，确认没动就传 `allow_stale:true`；纯坐标会**吸附**到附近唯一控件的中心；`target`/`anchor` 命中 0 个或多个都报错并列出候选；结果给出**实测落点 + 命中 + 是否重试**，画面没变化会额外提示 |
 | `computer_drag` | 按住拖到另一点 | `from_x/from_y/to_x/to_y`、`button`、`space` | 选文字、拉分隔条、拖文件；结果里带 `命中（拖动起点）：…` |
 | `computer_scroll` | 在当前指针位置或指定点滚动 | `direction`、`amount`(1–30)、`x/y`、`space` | — |
-| `computer_type` | 往控件写文字；给 `window`+`path` 时走 UIA 直接写，**不抢焦点、不动指针** | `text`、`window`、`path`、`mode: append\|replace`、`snapshot`、`submit` | 中文/Unicode 走剪贴板粘贴；`submit` 需要焦点 |
+| `computer_type` | 往控件写文字；给 `window`+`path` 时走 UIA 直接写，**不抢焦点、不动指针** | `text`、`window`、`path`、`mode: append\|replace`、`snapshot`、`submit` | 中文/Unicode 走剪贴板粘贴；`submit` 需要焦点。0.30.38 起打完把原剪贴板内容还回去（文字 / 图片 / 文件都算，原来为空就清空），打进去的字声明不进 Win+V 历史 |
 | `computer_key` | 按一个键或组合键 | `spec`（`ctrl+shift+s`、`enter`、`f5`）、`repeat`(1–20) | 快捷键优先于点菜单 |
 | `computer_ui` | 按控件路径操作：`list/invoke/select/toggle/expand/focus/value/click` | `action`、`path`、`window`、`snapshot`、`value`、`depth`、`limit` | 传 `snapshot` 时路径过期会 **STALE_REF** 拒绝，而不是点到替身控件上 |
 | `computer_focus_window` | 把某个窗口提到前台 | `handle` | 输入前常用 |

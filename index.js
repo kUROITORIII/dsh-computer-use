@@ -2587,22 +2587,43 @@ export function apply(ctx, config) {
       for (const key of ['intervalMs', 'tolerance', 'threshold']) {
         if (input[key] !== undefined) payload[key] = input[key]
       }
+      // D5: the helper handles one request at a time, so a single 120 s wait used to hold the
+      // whole queue — the next turn's first screenshot timed out behind it. Split the wait into
+      // ≤ WAIT_CHUNK_MS slices; between slices the helper is free to answer other requests.
+      // `resume` carries the previous frame across the boundary, so change / same / stable keep
+      // their meaning (stable still needs two unchanged comparisons in a row).
+      const WAIT_CHUNK_MS = 800
+      const waitStartedAt = Date.now()
       let result
-      try {
-        result = await host.request('wait', payload, timeoutMs + 5_000)
-      } catch (error) {
-        const text = String(error?.message ?? '')
-        if (/did not answer|timed out|timeout/u.test(text)) {
-          // "The helper did not answer" reads like a crash. It is not: the wait ran
-          // out while the screen kept changing, which is a different thing to do.
-          throw new Error(
-            `等待超时：${Math.round(timeoutMs / 1000)} 秒内画面没有${mode === 'pixel' ? '到指定状态' : '稳定下来'}。`
-            + '这不是插件坏了，是新界面一直在变（加载、动画、光标闪烁）。先截图看看它在忙什么，或把 timeoutMs 调大。',
-          )
+      let waitedMs = 0
+      let resume = false
+      while (waitedMs < timeoutMs) {
+        const slice = Math.min(timeoutMs - waitedMs, WAIT_CHUNK_MS)
+        const chunkPayload = { ...payload, timeoutMs: slice }
+        if (resume) chunkPayload.resume = true
+        let chunk
+        try {
+          chunk = await host.request('wait', chunkPayload, slice + 5_000)
+        } catch (error) {
+          const text = String(error?.message ?? '')
+          if (/did not answer|timed out|timeout/u.test(text)) {
+            // "The helper did not answer" reads like a crash. It is not: the wait ran
+            // out while the screen kept changing, which is a different thing to do.
+            throw new Error(
+              `等待超时：${Math.round(timeoutMs / 1000)} 秒内画面没有${mode === 'pixel' ? '到指定状态' : '稳定下来'}。`
+              + '这不是插件坏了，是新界面一直在变（加载、动画、光标闪烁）。先截图看看它在忙什么，或把 timeoutMs 调大。',
+            )
+          }
+          throw error
         }
-        throw error
+        waitedMs += Number.isFinite(chunk?.elapsedMs) ? chunk.elapsedMs : slice
+        result = chunk
+        if (chunk?.timedOut !== true) break
+        resume = true
+        await new Promise(resolve => setTimeout(resolve, 30))
       }
-      const elapsed = Math.round((result.elapsedMs ?? 0) / 100) / 10
+      if (result === undefined) result = { timedOut: true, diff: 1 }
+      const elapsed = Math.round((Date.now() - waitStartedAt) / 100) / 10
       if (mode === 'pixel') {
         if (result.timedOut === true) {
           return { summary: `等了 ${elapsed} 秒，这块区域没有${payload.mode === 'same' ? '稳定下来' : '发生变化'}（最后差异 ${result.diff}）。` }
