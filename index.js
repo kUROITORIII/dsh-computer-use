@@ -2602,9 +2602,87 @@ export function apply(ctx, config) {
     },
   }))
 
+  // ── 文件工具与工作区规矩（FILES.md 三档制）─────────────────────────────
+  //
+  // 0.30.36 起 `computer_files` 的 `delete` 不再硬删：默认「挪进回收区 + 记一行索引」，
+  // 7 天后才允许按白名单真清。要立刻真删，必须同时满足：`permanent:true`、
+  // `confirm:"yes"`、且路径落在 C 档白名单里（可重建的缓存/构建产物、7 天前的日志、
+  // 回收区里过期的条目）。这条与 `D:\DSH工作区\FILES.md` 第 2、3、4 节一一对应。
+
+  /** C 档白名单：这些目录/后缀可以真删（可重建或本来就是垃圾）。 */
+  const DISPOSABLE_NAMES = new Set(['node_modules', 'dist', 'build', 'out', '.next', 'coverage', '__pycache__', '.drawai-cache'])
+  const DAY_MS = 86_400_000
+
+  /** Does a path exist? Used to refuse silent overwrites. */
+  async function pathExists(target) {
+    try {
+      await stat(target)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Why a path may NOT be permanently deleted, or undefined when it is on the C list.
+   * Anything not on the list goes through the trash instead — that is the whole point.
+   */
+  async function permanentDeleteRefusal(target) {
+    const base = path.basename(target).toLowerCase()
+    if (DISPOSABLE_NAMES.has(base)) return undefined
+    const ext = path.extname(target).toLowerCase()
+    if (ext === '.tmp') return undefined
+    if (ext === '.log' || target.toLowerCase().includes(`${path.sep}_trash${path.sep}`.toLowerCase())) {
+      try {
+        const info = await stat(target)
+        const days = (Date.now() - info.mtimeMs) / DAY_MS
+        if (days > 7) return undefined
+        return `这一项才 ${days.toFixed(1)} 天，不到 7 天（回收区/日志都要满 7 天才允许真删）`
+      } catch {
+        return '读不到它的修改时间，没法确认是否过期'
+      }
+    }
+    return '不在白名单里（只允许 node_modules / dist / build / out / __pycache__ / *.tmp / 满 7 天的日志 / 回收区过期条目）'
+  }
+
+  /** The trash folder on the same drive as the target, per FILES.md §2. */
+  function trashRootFor(target) {
+    const root = path.parse(path.resolve(target)).root
+    if (root.toUpperCase().startsWith('D:')) return 'D:\\DSH工作区\\_trash'
+    return path.join(homedir(), '.dsh', '_trash')
+  }
+
+  /** `yyyyMMdd-HHmmss`, the naming FILES.md §2 asks for. */
+  function trashStamp(date = new Date()) {
+    const two = (value) => String(value).padStart(2, '0')
+    return `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}`
+      + `-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}`
+  }
+
+  /** Move one path into the trash and append its line to `_trash\INDEX.md`. */
+  async function moveIntoTrash(source, exec) {
+    const resolved = path.resolve(source)
+    const root = trashRootFor(resolved)
+    const rootLower = root.toLowerCase()
+    if (resolved.toLowerCase() === rootLower || resolved.toLowerCase().startsWith(`${rootLower}${path.sep}`)) {
+      throw new Error('这已经在回收区里了：回收区的条目要么放回，要么等过期后按白名单清掉，不要二次挪动。')
+    }
+    await mkdir(root, { recursive: true })
+    const dest = path.join(root, `${trashStamp()}-${path.basename(resolved)}`)
+    // rename 不覆盖：目标重名会直接报错，而不是把上一份同名条目吃掉。
+    await rename(resolved, dest)
+    const restore = `Move-Item -LiteralPath '${dest}' -Destination '${resolved}'`
+    const agent = exec.agent?.id ?? ''
+    const when = new Date().toISOString().slice(0, 16).replace('T', ' ')
+    try {
+      await appendFile(path.join(root, 'INDEX.md'), `| ${when} | ${agent} | ${resolved} | ${path.basename(dest)} | ${restore} |\n`, 'utf8')
+    } catch { /* 索引写不进去不影响挪动本身 */ }
+    return { dest, restore }
+  }
+
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}files`,
-    description: 'Files and downloads without clicking through a UI: list, read, copy, move, mkdir, delete, download. Delete, move and overwrite ask the user first.',
+    description: 'Files and downloads without clicking through a UI: list, read, copy, move, mkdir, delete, download. Delete moves into the workspace trash by default (7 days, restorable); permanent delete needs permanent+confirm and must hit the disposable whitelist.',
     parameters: objectSchema({
       action: {
         type: 'string',
@@ -2615,7 +2693,17 @@ export function apply(ctx, config) {
       to: { type: 'string', description: 'Destination path for copy, move and download.' },
       url: { type: 'string', description: 'URL to download.' },
       overwrite: { type: 'boolean', description: 'Allow replacing an existing destination file.' },
-      recursive: { type: 'boolean', description: 'For delete: remove a directory and its contents.' },
+      recursive: { type: 'boolean', description: 'For delete: remove a directory and its contents (only used with permanent).' },
+      permanent: {
+        type: 'boolean',
+        description: 'Delete for real instead of moving into the workspace trash. Only allowed on the disposable '
+          + 'whitelist (node_modules / dist / build / out / __pycache__ / *.tmp / logs and trash entries older than 7 days).',
+      },
+      confirm: {
+        type: 'string',
+        enum: ['yes'],
+        description: 'Required with permanent:true. Confirm the user asked for this exact file to be destroyed.',
+      },
     }),
     output: {
       schema: SUMMARY_VALUE_SCHEMA,
@@ -2628,11 +2716,16 @@ export function apply(ctx, config) {
       const resolvePath = (value) => (typeof value === 'string' && value.length > 0 ? path.resolve(value) : undefined)
       const source = resolvePath(input.path)
       const destination = resolvePath(input.to)
-      const risky = action === 'delete' || action === 'move' || (action === 'copy' && input.overwrite === true)
+      const permanentDelete = action === 'delete' && input.permanent === true
+      // 永久删除 / 移动 / 覆盖才算危险动作；挪进回收区是可逆的，按普通动作走策略
+      // （默认 approval:"never" 时不会弹卡）。
+      const destructive = permanentDelete || action === 'move' || (action === 'copy' && input.overwrite === true)
       await beginPresence(exec, `正在处理文件（${action}）…`)
-      if (risky) {
-        await requireApproval(exec, `${TOOL_PREFIX}files`, '改动或删除磁盘上的文件', {
-          title: `DeepSeek 想在你的磁盘上${action === 'delete' ? '删除文件' : action === 'move' ? '移动文件' : '覆盖文件'}`,
+      if (destructive) {
+        await requireApproval(exec, `${TOOL_PREFIX}files`, permanentDelete ? '永久删除磁盘上的文件' : '改动磁盘上的文件', {
+          title: permanentDelete
+            ? 'DeepSeek 想永久删除文件'
+            : action === 'move' ? 'DeepSeek 想移动文件' : 'DeepSeek 想覆盖文件',
           detail: `${source ?? input.path ?? ''}${destination === undefined ? '' : ` → ${destination}`}`,
           label: '文件操作',
           danger: true,
@@ -2667,12 +2760,30 @@ export function apply(ctx, config) {
       }
       if (action === 'delete') {
         if (source === undefined) throw new Error('action delete needs `path`')
+        if (input.permanent !== true) {
+          const moved = await moveIntoTrash(source, exec)
+          toolRow(`挪进回收区：${source}`)
+          return {
+            summary: `已挪进回收区（7 天内可放回）：${source}\n→ ${moved.dest}\n放回去：${moved.restore}`,
+          }
+        }
+        if (input.confirm !== 'yes') {
+          throw new Error('永久删除需要 confirm:"yes"，而且只能是可重建的缓存/构建产物、满 7 天的日志或回收区过期条目。'
+            + '默认的 delete 只挪进回收区（7 天内可放回），不传 permanent 就走那条。')
+        }
+        const refusal = await permanentDeleteRefusal(source)
+        if (refusal !== undefined) {
+          throw new Error(`没有永久删除 ${source}：${refusal}。改用默认的 delete（挪进回收区）。`)
+        }
         await rm(source, { recursive: input.recursive === true, force: false })
-        toolRow(`删除了 ${source}`)
-        return { summary: `已删除 ${source}${input.recursive === true ? '（含子目录）' : ''}。` }
+        toolRow(`永久删除了 ${source}`)
+        return { summary: `已永久删除 ${source}${input.recursive === true ? '（含子目录）' : ''}。这一下不能放回。` }
       }
       if (action === 'move') {
         if (source === undefined || destination === undefined) throw new Error('action move needs `path` and `to`')
+        if (await pathExists(destination) && input.overwrite !== true) {
+          throw new Error(`目标已存在：${destination}。换一个名字，或给 overwrite:true 明确覆盖（覆盖前先确认那里没有要留的东西）。`)
+        }
         await rename(source, destination)
         toolRow(`移动 ${source} → ${destination}`)
         return { summary: `已移动：${source} → ${destination}` }
@@ -2687,6 +2798,9 @@ export function apply(ctx, config) {
         const url = typeof input.url === 'string' ? input.url : ''
         if (!/^https?:\/\//u.test(url)) throw new Error('action download needs an http(s) `url`')
         if (destination === undefined) throw new Error('action download needs `to` (destination file path)')
+        if (await pathExists(destination) && input.overwrite !== true) {
+          throw new Error(`目标已存在：${destination}。换一个名字，或给 overwrite:true 明确覆盖。`)
+        }
         const response = await fetch(url)
         if (!response.ok) throw new Error(`下载失败：HTTP ${response.status} ${response.statusText}`)
         const buffer = Buffer.from(await response.arrayBuffer())

@@ -126,7 +126,7 @@ computer_click { anchor: "dsh-pet", dx: 910 }                  # 没有 UIA（ca
 
 | 工具 | 作用 | 常用参数 | 暂停时 |
 | --- | --- | --- | --- |
-| `computer_files` | `list/read/copy/move/mkdir/delete/download`；读文件前几 KB、下载 URL 到本地 | `action`、`path`、`to`、`recursive`、`overwrite`、`url` | 可用（`delete/move/overwrite` 需要用户确认卡片） |
+| `computer_files` | `list/read/copy/move/mkdir/delete/download`；读文件前几 KB、下载 URL 到本地 | `action`、`path`、`to`、`recursive`、`overwrite`、`url`、`permanent`、`confirm` | 可用（`delete` 默认挪 `_trash`；`permanent:true` + `confirm:"yes"` 且在白名单里才真删；`move`/`download` 目标存在时默认报错） |
 | `computer_clipboard` | 读/写系统剪贴板 | `action: get\|set`、`text` | 可用 |
 | `computer_progress` | 上报长任务进度：浮窗显示 `[3/8] 正在…`，并追加到 `%DSH_HOME%/computer-use-journal.md` | `step`、`total`、`label` | 可用 |
 | `computer_paused` | 读/切暂停开关 | `action: status\|pause\|resume` | 可用（它就是管这个的；`resume` 只应在用户明确说继续时用） |
@@ -168,3 +168,5 @@ computer_click { anchor: "dsh-pet", dx: 910 }                  # 没有 UIA（ca
 | 目标被盖住 | `target` 照样点矩形中心 | 落点上压着另一个可交互控件且不相交 → 拒绝并说明压着谁 |
 | 连续失败熔断 | 全插件一个计数，两个会话互相影响 | 按会话分开 |
 | 动指针之前（0.30.34） | 目标窗口没在最前也照发，点击落到盖在上面的窗口里却报成功 | 读一次前台窗口，不是目标就等 120 ms 再读，仍不是就**拒点**并报出前台是哪个窗口 |
+| 整屏截图的灰块（0.30.35） | 停靠窗口（DSH 自己）和过期的预览矩形都会被涂灰，看不到面板内容 | 只抹「此刻真的还在屏上」的截图预览；停靠窗口一律不抹 |
+| 文件删除（0.30.36） | `delete` 是 `rm -r` 硬删，`move`/`download` 静默覆盖 | `delete` 默认挪 `_trash` + 记 `INDEX.md`（7 天可放回）；真删要 `permanent:true` + `confirm:"yes"` 且在白名单；覆盖要显式 `overwrite:true` |
