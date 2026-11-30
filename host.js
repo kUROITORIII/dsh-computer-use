@@ -49,6 +49,7 @@ export class DesktopHost {
   #disposed = false
   #decoder = new StringDecoder('utf8')
   #buffer = ''
+  #info = null
 
   /**
    * @param options - helper locations and limits.
@@ -58,6 +59,11 @@ export class DesktopHost {
   constructor({ scriptPath, timeoutMs = DEFAULT_TIMEOUT_MS }) {
     this.#scriptPath = scriptPath
     this.#timeoutMs = timeoutMs
+  }
+
+  /** What the running helper reported on its ready line, or null before it has started. */
+  get info() {
+    return this.#info
   }
 
   /** Start the helper if it is not running; resolves when it reports ready. */
@@ -161,6 +167,14 @@ export class DesktopHost {
     }
     if (payload.ready === true) {
       this.#ready = true
+      // 优化 9：helper 在 ready 行里报自己的版本和能力位。以前要靠「某个字段在不在」
+      // 猜对面新旧，猜错过（0.30.28 那行「字段缺席 = 老 host」就不成立）。
+      this.#info = {
+        platform: typeof payload.platform === 'string' ? payload.platform : '',
+        dpi: typeof payload.dpi === 'string' ? payload.dpi : '',
+        version: typeof payload.version === 'string' ? payload.version : '',
+        features: Array.isArray(payload.features) ? payload.features.map(String) : [],
+      }
       return
     }
     const pending = this.#pending.get(payload.id)
@@ -174,6 +188,7 @@ export class DesktopHost {
   /** Reject every in-flight request after the helper died. */
   #failPending(reason) {
     this.#ready = false
+    this.#info = null
     for (const [, pending] of this.#pending) {
       clearTimeout(pending.timer)
       pending.reject(new DesktopHostError(reason, 'DESKTOP_HELPER_EXITED'))

@@ -2904,7 +2904,18 @@ function Write-Response($payload) {
     $script:stdoutWriter.WriteLine((ConvertTo-Json -InputObject $payload -Compress -Depth 12))
 }
 
-Write-Response ([ordered]@{ ready = $true; platform = 'win32'; dpi = $dpiMode; pid = $PID })
+# 版本与能力位随 ready 一起报（优化 9）：调用方不用再靠「某个字段缺席」去猜 helper 的新旧。
+# 版本取自插件目录的 package.json，读不到就报空串，不影响启动。
+$script:helperVersion = ''
+try {
+    $packageJson = Join-Path (Split-Path -Parent $PSScriptRoot) 'package.json'
+    $script:helperVersion = [string](ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($packageJson))).version
+} catch { $script:helperVersion = '' }
+Write-Response ([ordered]@{
+    ready = $true; platform = 'win32'; dpi = $dpiMode; pid = $PID
+    version = $script:helperVersion
+    features = @('skipUnchanged', 'cropChanged', 'notAfter', 'waitResume')
+})
 
 # （0.30.22 起这里有过一次启动预热：对前台窗口中心 FromPoint 一次。实测无效——
 #  Chromium 的命中失手是间歇性的，不是「建一次树就好」，已删。治法见 Get-HitAt 的就地重问。）

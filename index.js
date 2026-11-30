@@ -1153,6 +1153,11 @@ export function apply(ctx, config) {
           : '没有暂停，输入是允许的。')
           + (pauseHotkeyFailure.length > 0
             ? `\n⚠ 暂停热键 ${pauseHotkeyFailure} 没能注册（可能被别的程序占用）——这个键现在不刹车，请用 /pause 或卡片上的暂停。`
+            : '')
+          // 优化 9：helper 报上来的版本与能力位。helper 还没启动过时这段为空（不为了
+          // 看一行状态去起一个进程）。
+          + (host.info?.version
+            ? `\n桌面助手：${host.info.version}${host.info.features.length > 0 ? `（能力：${host.info.features.join(' / ')}）` : ''}。`
             : ''),
       }
     },
@@ -2134,9 +2139,11 @@ export function apply(ctx, config) {
     const cropBase = changeRect && typeof previousCapture?.captureId === 'string'
       ? { cropBase: previousCapture.captureId }
       : {}
-    try {
-      if (region !== undefined) {
-        captured = await host.request('zoomshot', {
+    const needSkip = settings.dedupeShots && region === undefined
+    // 截图请求的两种形态（要 / 不要 host 帮我们判「一张没变」）。host 判没变时既不编码
+    // PNG 也不落盘，省掉一次全分辨率编码 + 读盘 + sha1（优化 5）。
+    const shotArgs = region !== undefined
+      ? {
           outPath: file,
           maxWidth: settings.maxImageWidth,
           x: region.x,
@@ -2145,13 +2152,27 @@ export function apply(ctx, config) {
           height: region.height,
           ...windowHandle === undefined ? { monitor } : { handle: windowHandle },
           ...masks.length === 0 ? {} : { masks },
-        })
-      } else if (windowHandle === undefined) {
-        captured = await host.request('screenshot', { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks }, ...changeRect ? { cropChanged: true, ...cropBase } : {} })
-      } else {
-        captured = await host.request('windowshot', { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true, ...cropBase } : {} })
+        }
+      : windowHandle === undefined
+        ? { outPath: file, monitor, maxWidth: settings.maxImageWidth, ...masks.length === 0 ? {} : { masks }, ...changeRect ? { cropChanged: true, ...cropBase } : {} }
+        : { handle: windowHandle, outPath: file, maxWidth: settings.maxImageWidth, ...changeRect ? { cropChanged: true, ...cropBase } : {} }
+    const shotOp = region !== undefined ? 'zoomshot' : windowHandle === undefined ? 'screenshot' : 'windowshot'
+    try {
+      captured = await host.request(shotOp, needSkip ? { ...shotArgs, skipUnchanged: true } : shotArgs)
+      // host 的像素缓存是全机唯一的一张；它说「没变」时可能比的是别的会话截图，那就不是
+      // 「模型手里这张还新」——只有 captureId 正是这个会话上一张时才认，否则重拍一张真图。
+      const hostKeptMatches = captured?.unchanged === true
+        && previousCapture !== undefined
+        && typeof captured.captureId === 'string'
+        && previousCapture.captureId === captured.captureId
+        && previousCapture.imageWidth === captured.imageWidth
+        && previousCapture.imageHeight === captured.imageHeight
+        && (previousCapture.handle ?? null) === (windowHandle !== undefined ? windowHandle : null)
+        && (previousCapture.monitor ?? null) === (windowHandle !== undefined ? null : monitor)
+      if (captured?.unchanged === true && !hostKeptMatches) {
+        captured = await host.request(shotOp, shotArgs)
       }
-      bytes = await readFile(file)
+      bytes = captured?.unchanged === true ? undefined : await readFile(file)
     } finally {
       // With `keepShots > 0` the file stays: the user asked to be able to open
       // exactly what the agent saw. Pruning keeps the folder bounded.
@@ -2182,8 +2203,10 @@ export function apply(ctx, config) {
     // change" while pointing at a completely different picture.
     const targetKey = `${agentKey}:${isWindow ? `window:${windowHandle}` : `monitor:${monitor}`}`
       + `${isRegion ? `:r:${region.x},${region.y},${region.width},${region.height}` : ''}`
-    const hash = createHash('sha1').update(bytes).digest('hex')
-    const unchanged = settings.dedupeShots && lastShotHash.get(targetKey) === hash
+    // host 已经替我们判过「一张没变」时没有图可哈希；那种情况下 unchanged 直接为真。
+    const hash = bytes === undefined ? undefined : createHash('sha1').update(bytes).digest('hex')
+    const unchanged = settings.dedupeShots
+      && (captured?.unchanged === true || (hash !== undefined && lastShotHash.get(targetKey) === hash))
     // 这个哈希只在图真的交到模型手里之后才记（见下）。提前记的话，saveImage 失败
     // 会让下一次截图回「画面没变，你手里那张仍有效」——可那张其实没送到。
     const record = {
@@ -2292,6 +2315,11 @@ export function apply(ctx, config) {
           `No new image is attached — the one you already have is still current, so ${mapping}`,
         ].join('\n'),
       }
+    }
+    if (bytes === undefined) {
+      // 到不了这里：host 说「没变」但缓存不是这个会话那张时，上面已经重拍过一张真的。
+      // 真到了说明那条判定漏了一种形状，宁可报错，也不要拿 undefined 去存图。
+      throw new Error('截图没有拿到图像数据（host 报「画面没变」，但这个会话手里没有同一张图）——再截一次。')
     }
     const ref = await attachments.saveImage({ data: bytes, mediaType: 'image/png', name: 'capture.png' })
     lastShotHash.set(targetKey, hash)
@@ -4883,9 +4911,15 @@ export function apply(ctx, config) {
       if (failure === undefined) setStatus(`批量完成 · ${done.length} 步`)
       if (args?.capture === false) return { summary: [header, ...lines].join('\n') }
       try {
-        const shot = await captureOnce(exec, {
-          window: Number.isInteger(args?.window) ? args.window : undefined,
-        })
+        // 优化 4：没指定 capture 的目标时，沿用这个会话最后一张图的目标（窗口），而不是
+        // 每次都回整屏——整屏既贵，又和模型手里的窗口图不是同一个坐标系。
+        const lastCapture = captures.get(exec.agent?.id ?? '')
+        const followHandle = Number.isInteger(args?.window)
+          ? args.window
+          : lastCapture?.kind === 'window' && Number.isInteger(lastCapture.handle)
+            ? lastCapture.handle
+            : undefined
+        const shot = await captureOnce(exec, { window: followHandle })
         const summary = [header, ...lines, '', shot.summary].join('\n')
         return shot.image === undefined ? { summary } : { summary, image: shot.image }
       } catch (error) {
