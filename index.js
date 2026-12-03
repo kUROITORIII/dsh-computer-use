@@ -1895,6 +1895,21 @@ export function apply(ctx, config) {
    */
   const pressIndex = new Map()
   const pressKey = (agent, seq) => `${agent ?? ''}\u0000${seq}`
+
+  /**
+   * 回执里「这次按下是哪个」。
+   *
+   * 复核第 6 轮点名：旧写法用 `firstLogged && retryLogged` 合并判断，两次里只要有一条
+   * 没写进日志，另一条**已经落盘**的编号也会被一起藏掉。这里按**尝试**分别报：写成功的
+   * 给完整 pressId，写失败的明说「无可引用编号」，绝不因为另一条失败就把这条的编号扣下。
+   */
+  function pressReceiptText(agentId, attempts) {
+    const parts = attempts.map(({ label, seq, logged }) => (logged
+      ? `${label} ${seq}：pressId ${runId}:${agentId}:${seq}`
+      : `${label} ${seq}：日志写入失败，无可引用编号`))
+    const hint = attempts.some(({ logged }) => !logged) ? '（写失败的那一下别重按，先截图确认结果）' : ''
+    return `${parts.join('；')}${hint}`
+  }
   async function alignWindowTarget(exec) {
     lastAlignChanged = false
     const capture = captures.get(exec.agent?.id ?? '')
@@ -2554,8 +2569,8 @@ export function apply(ctx, config) {
       },
       clickSeq: {
         type: 'integer',
-        description: 'Older form of the press id: the clickSeq the click printed. Validated against this session, this plugin run '
-          + 'and a real press (a refused pressed:0 record is rejected). Prefer pressId.',
+        description: 'Deprecated and rejected on its own: a bare number cannot tell two plugin runs apart. '
+          + 'Pass the full pressId the click printed instead, or give neither field to record the observation unlinked.',
       },
       pressId: {
         type: 'string',
@@ -2606,21 +2621,13 @@ export function apply(ctx, config) {
         pressId = value.pressId
         seq = Number(key.slice(key.lastIndexOf('\u0000') + 1))
       } else if (wanted !== undefined && wanted !== null) {
-        if (!Number.isInteger(wanted) || wanted <= 0) {
-          throw new Error(`没记：clickSeq 要么是点击结果行里给的那个正整数，要么不传（不关联按下）。收到的是 ${JSON.stringify(wanted)}。`)
-        }
-        const known = pressIndex.get(pressKey(agent, wanted))
-        if (known === undefined) {
-          throw new Error(`没记：第 ${wanted} 次按下不在这次运行里。`
-            + '插件重载后编号会从 1 重来，旧日志里的同号不能拿来用；请从这次点击结果里的「pressId」抄一个，'
-            + '或者不传（那条观察就不关联任何一次按下）。')
-        }
-        if (known.pressed === 0) {
-          throw new Error(`没记：第 ${wanted} 条是「拒绝记录」（pressed:0）——那一下没有真的按下去，`
-            + '结果不能挂在它上面。换成真正按下那一条的编号，或者不传。')
-        }
-        seq = wanted
-        pressId = known.pressId
+        // 复核第 6 轮：只给数字不够。同一个 agent 在运行 A 点出 #1、重载后在运行 B
+        // 又点出 #1，裸数字在两道检查里都成立，结果会挂到 B 上。八批还没公开发布，
+        // 所以直接拒绝这条旧写法，只认完整 pressId（内含 runId）。
+        throw new Error(`没记：只给 clickSeq（${wanted}）不够——插件重载后编号会从 1 重来，`
+          + '同一个号可能属于另一次运行里的另一条按下。'
+          + '请从点击回执里抄**完整的 pressId**（形如 `<runId>:<agent>:<seq>`）；'
+          + '分不清是哪一次按下的，就不传关联参数，这条观察会记成「不关联」。')
       }
       const wrote = logClick({
         at: new Date().toISOString(),
@@ -2635,11 +2642,7 @@ export function apply(ctx, config) {
       })
       // 复核要求：只有真的写进磁盘才许说「已记下」；写失败要把内容原样还回去，别让它以为记过了。
       if (!wrote) {
-        throw new Error('观察没落盘：点击日志写不进去（' + CLICK_LOG_PATH + '）。'
-          + '下面是我收到的内容（**已按长度截断**），连同关联标识一起抄走再重试：'
-          + `outcome=${outcome}；subject=${subject}；source=${source}`
-          + `${evidence.length > 0 ? `；evidence=${evidence}` : ''}`
-          + `${pressId === undefined ? '；关联：无' : `；关联：pressId=${pressId}`}。别当作已经记过。`)
+        throw new Error(observationNotPersisted({ outcome, subject, source, evidence, pressId }))
       }
       const link = seq === undefined
         ? '这次没有关联到按下（要关联就把点击结果里的 pressId 带上）'
@@ -4126,6 +4129,21 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 「观察没落盘」的报错正文。
+   *
+   * 复核第 6 轮的两条要求都在这：① 内容按长度截断要说清楚（subject/source/evidence
+   * 入库前各自截过），不能再说「原样还回」；② **关联标识必须留着**，否则重试时不知道
+   * 这条观察属于哪一次按下。
+   */
+  function observationNotPersisted({ outcome, subject, source, evidence, pressId }) {
+    return '观察没落盘：点击日志写不进去（' + CLICK_LOG_PATH + '）。'
+      + '下面是我收到的内容（**已按长度截断**），连同关联标识一起抄走再重试：'
+      + `outcome=${outcome}；subject=${subject}；source=${source}`
+      + `${evidence.length > 0 ? `；evidence=${evidence}` : ''}`
+      + `${pressId === undefined ? '；关联：无' : `；关联：pressId=${pressId}`}。别当作已经记过。`
+  }
+
+  /**
    * 这次按下时，插件手里那张图的身份和窗口几何。
    *
    * 0.30.45 起每次实际按下都单独记一条，所以每条记录都要能自己回答「比的是哪张图、
@@ -4962,15 +4980,10 @@ export function apply(ctx, config) {
       const landedText = landed === undefined ? '落点未知（没测到光标）' : `落点 (${landed.x}, ${landed.y})`
       // 复核要的「回执里给一个能直接引用的按下 ID」：给**完整 pressId**（runId 是完整 UUID），
       // 模型不必记序号，抄这一行给 computer_result 就行；重载后同号也不会串到上一次。
-      const pressIdOf = (seq) => `${runId}:${exec.agent?.id ?? ''}:${seq}`
-      const seqText = retried
-        ? (firstLogged && retryLogged
-          ? `按下 clickSeq ${pressOneSeq}（落空，pressId ${pressIdOf(pressOneSeq)}）`
-            + ` → ${retrySeq}（重试，pressId ${pressIdOf(retrySeq)}）`
-          : '按下成功，但日志写入失败——这一下**没有可引用的编号**，别因此重按')
-        : (firstLogged
-          ? `按下 clickSeq ${pressOneSeq}；pressId ${pressIdOf(pressOneSeq)}`
-          : '按下成功，但日志写入失败——这一下**没有可引用的编号**，别因此重按')
+      // 按尝试分别报：一条写失败不许把另一条已经落盘的编号连坐藏掉（复核第 6 轮）。
+      const receiptAttempts = [{ label: '按下', seq: pressOneSeq, logged: firstLogged }]
+      if (retried) receiptAttempts.push({ label: '补点', seq: retrySeq, logged: retryLogged })
+      const seqText = pressReceiptText(exec.agent?.id ?? '', receiptAttempts)
       return `${label} ${button} at ${where}.${snappedNote}`
         + `${notes.length > 0 ? `\n${notes.join('\n')}` : ''}`
         + `\n${landedText}；${hitLine(finalHit)}；${seqText}`
