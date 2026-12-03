@@ -1879,11 +1879,22 @@ export function apply(ctx, config) {
   /** Per-process click counter, so the first clicks after a restart can be filtered out. */
   let clickSeq = 0
   /**
-   * 每个会话最近一次真正按下的 clickSeq。
-   * `computer_result` 用它把「结果观察」挂到某一次按下上——观察往往在几十秒之后才写，
-   * 模型未必记得那个序号。
+   * 这一次插件加载的身份。`clickSeq` 重载后从 1 重来，旧 JSONL 里会有同号记录，
+   * 只看编号分不清「这次的第 7 次」和「上一次加载的第 7 次」——所以每条记录都带
+   * `runId`，每次按下再带一个全局唯一的 `pressId = runId:agent:clickSeq`。
    */
-  const lastPressByAgent = new Map()
+  const runId = randomUUID().slice(0, 8)
+  /**
+   * 这次运行里真正发生过的按下：`agent + '\u0000' + clickSeq` → { pressId, pressed }。
+   *
+   * `computer_result` 只用它做两件事：验证显式给的 `clickSeq` 确实是这个 agent
+   * 在这次运行里按下过的编号，以及把 `pressId` 抄进结果记录。**不做默认回填**——
+   * 复核指出过一条真实的错链：DOWNLOAD 是第 7 次按下，点开队列是第 8 次，观察
+   * 发生在 #8 之后；按「最近一次按下」回填会把结果挂到 #8 上，而那一下只是打开了
+   * 队列。宁可留空，让调用方从点击回执里抄编号。
+   */
+  const pressIndex = new Map()
+  const pressKey = (agent, seq) => `${agent ?? ''}\u0000${seq}`
   async function alignWindowTarget(exec) {
     lastAlignChanged = false
     const capture = captures.get(exec.agent?.id ?? '')
@@ -2537,11 +2548,15 @@ export function apply(ctx, config) {
       },
       evidence: {
         type: 'string',
-        description: 'The concrete thing you saw: task id, file path, queue row, status text. Required for any outcome other than unknown.',
+        description: 'The concrete thing you saw: task id, file path, queue row, status text. Required for any outcome other than unknown. '
+          + 'A greyed-out button only proves "the button is disabled" — record unknown with that as the evidence. '
+          + 'Only an explicit Queued / Downloading row that names this subject supports queued / in_progress.',
       },
       clickSeq: {
         type: 'integer',
-        description: 'Which press this belongs to. Defaults to this session\'s most recent press.',
+        description: 'Which press this belongs to: the clickSeq printed by the click you are reporting. '
+          + 'Omit it when you cannot tell which press caused this — the observation is then recorded without a link, '
+          + 'which is better than attaching it to the next press (opening a queue is also a press).',
       },
     }, ['outcome', 'subject', 'source']),
     output: {
@@ -2563,20 +2578,50 @@ export function apply(ctx, config) {
           + '没读到证据就只能写 outcome:"unknown"，或者先去看下载队列/文件，把看到的东西写进 evidence。')
       }
       const agent = exec.agent?.id ?? ''
-      const seq = Number.isInteger(args?.clickSeq) ? args.clickSeq : lastPressByAgent.get(agent)
-      logClick({
+      // 显式给的编号必须**属于这个 agent、这次运行、而且真的按下去过**。
+      // 复核点名的三条错路：另一个会话的编号、`pressed:0` 的拒绝记录、重载前的同号。
+      const wanted = args?.clickSeq
+      let seq
+      let pressId
+      if (wanted !== undefined && wanted !== null) {
+        if (!Number.isInteger(wanted) || wanted <= 0) {
+          throw new Error(`没记：clickSeq 要么是点击结果行里给的那个正整数，要么不传（不关联按下）。收到的是 ${JSON.stringify(wanted)}。`)
+        }
+        const known = pressIndex.get(pressKey(agent, wanted))
+        if (known === undefined) {
+          throw new Error(`没记：第 ${wanted} 次按下不在这次运行里。`
+            + '插件重载后编号会从 1 重来，旧日志里的同号不能拿来用；请从这次点击结果里的「clickSeq」抄一个，'
+            + '或者不传 clickSeq（那样这条观察就不关联任何一次按下）。')
+        }
+        if (known.pressed === 0) {
+          throw new Error(`没记：第 ${wanted} 条是「拒绝记录」（pressed:0）——那一下没有真的按下去，`
+            + '结果不能挂在它上面。换成真正按下那一条的编号，或者不传 clickSeq。')
+        }
+        seq = wanted
+        pressId = known.pressId
+      }
+      const wrote = logClick({
         at: new Date().toISOString(),
         agent,
         kind: 'result',
         clickSeq: seq,
+        pressId,
         outcome,
         subject,
         source,
         evidence: evidence.length > 0 ? evidence : undefined,
       })
-      const link = seq === undefined ? '还没有可关联的按下' : `关联到第 ${seq} 次按下`
+      // 复核要求：只有真的写进磁盘才许说「已记下」；写失败要把内容原样还回去，别让它以为记过了。
+      if (!wrote) {
+        throw new Error('观察没落盘：点击日志写不进去（' + CLICK_LOG_PATH + '）。内容没丢，先抄走：'
+          + `outcome=${outcome}；subject=${subject}；source=${source}`
+          + `${evidence.length > 0 ? `；evidence=${evidence}` : ''}。别当作已经记过。`)
+      }
+      const link = seq === undefined
+        ? '这次没有关联到按下（要关联就在下一次带上点击结果里的 clickSeq）'
+        : `关联到第 ${seq} 次按下（pressId ${pressId}）`
       return {
-        summary: `已记下结果观察：${outcome}（${link}）。`
+        summary: `已记下结果观察：${outcome}（已落盘；${link}）。`
           + (outcome === 'unknown' ? ' 记的是 unknown：等看到下载队列或文件再补一条。' : ''),
       }
     },
@@ -3996,15 +4041,34 @@ export function apply(ctx, config) {
     return ratio
   }
 
-  /** Append one click record; never let logging break the click itself. */
+  /**
+   * Append one record. Never let logging break the click itself — but report whether
+   * it actually landed on disk.
+   *
+   * 复核指出：旧写法吞掉 `appendFileSync` 的异常，`computer_result` 照样回「已记下」，
+   * 等于对一件没发生的事打勾。点击路径不关心返回值（失败只是少一条诊断），
+   * `computer_result` 必须关心：只有真写成功才许说已记录。
+   */
   function logClick(record) {
     try {
-      appendFileSync(CLICK_LOG_PATH, `${JSON.stringify(record)}\n`, 'utf8')
-      // 只有「真的按下」的记录才更新「最近一次按下」：被拒的记录（pressed:0）和结果观察都不算。
-      if (record?.attempt !== undefined && record.pressed !== 0 && typeof record.clickSeq === 'number') {
-        lastPressByAgent.set(record.agent ?? '', record.clickSeq)
+      if (record?.runId === undefined) record.runId = runId
+      const hasPress = record?.attempt !== undefined && typeof record.clickSeq === 'number'
+      if (hasPress && record.pressId === undefined) {
+        record.pressId = `${runId}:${record.agent ?? ''}:${record.clickSeq}`
       }
-    } catch { /* diagnostics only */ }
+      appendFileSync(CLICK_LOG_PATH, `${JSON.stringify(record)}\n`, 'utf8')
+      if (hasPress) {
+        // 每次「尝试按下」都进索引，包括被拒的（pressed:0）：拒绝记录也要能被
+        // 指着说「这一条不是按下」，而不是报「没这个编号」。
+        pressIndex.set(pressKey(record.agent, record.clickSeq), {
+          pressId: record.pressId,
+          pressed: record.pressed ?? 1,
+        })
+      }
+      return true
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -4817,9 +4881,13 @@ export function apply(ctx, config) {
         presence.pill(finalHit.window.trim().slice(0, 60), settings.pillCorner, 4000)
       }
       const landedText = landed === undefined ? '落点未知（没测到光标）' : `落点 (${landed.x}, ${landed.y})`
+      // 复核要的「回执里给一个能直接引用的按下 ID」：模型不必记序号，抄这一行就行。
+      const seqText = retried
+        ? `按下 clickSeq ${pressOneSeq}（落空）→ ${pressOneSeq + 1}（重试）`
+        : `按下 clickSeq ${pressOneSeq}`
       return `${label} ${button} at ${where}.${snappedNote}`
         + `${notes.length > 0 ? `\n${notes.join('\n')}` : ''}`
-        + `\n${landedText}；${hitLine(finalHit)}`
+        + `\n${landedText}；${hitLine(finalHit)}；${seqText}`
     },
   })))
 

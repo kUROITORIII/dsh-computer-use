@@ -131,7 +131,7 @@ computer_click { anchor: "dsh-pet", dx: 910 }                  # 没有 UIA（ca
 | `computer_files` | `list/read/copy/move/mkdir/delete/download`；读文件前几 KB、下载 URL 到本地 | `action`、`path`、`to`、`recursive`、`overwrite`、`url`、`permanent`、`confirm` | 可用（`delete` 默认挪 `_trash`；`permanent:true` + `confirm:"yes"` 且在白名单里才真删；`move`/`download` 目标存在时默认报错） |
 | `computer_clipboard` | 读/写系统剪贴板 | `action: get\|set`、`text` | 可用 |
 | `computer_progress` | 上报长任务进度：浮窗显示 `[3/8] 正在…`，并追加到 `%DSH_HOME%/computer-use-journal.md` | `step`、`total`、`label` | 可用
-| `computer_result` | 记一条「点完之后实际发生了什么」（下载排队/进行中/完成/失败/未知），写进点击日志并用 clickSeq 关联到那次按下；evidence 为空时只允许 unknown | outcome、subject、source、evidence、clickSeq | 可用 |
+| `computer_result` | 记一条「点完之后实际发生了什么」（下载排队/进行中/完成/失败/未知），写进点击日志；`evidence` 为空时只允许 `unknown` | outcome、subject、source、evidence、clickSeq | 0.30.51 起 **`clickSeq` 从点击结果行末尾抄**（`按下 clickSeq 7`）；**不传就记成「不关联」**，不再猜「最近一次按下」——点开队列也是按下，会把结果挂到那一下上。给的编号必须属于本会话、本次运行、且真的按下过（`pressed:0` 的拒绝记录、重载前的同号都拒绝）。**只有真写进磁盘才回「已记下」**，写失败会把内容原样还回来 |
 | `computer_paused` | 读/切暂停开关 | `action: status\|pause\|resume` | 可用（它就是管这个的；`resume` 只应在用户明确说继续时用） |
 
 ## 五、成本速查
