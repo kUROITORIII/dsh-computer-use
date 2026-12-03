@@ -3827,6 +3827,24 @@ export function apply(ctx, config) {
    * 0.30.45 起每次实际按下都单独记一条，所以每条记录都要能自己回答「比的是哪张图、
    * 哪个窗口」——否则两张不同截图下的两次按下会被当成同一次去算偏差。
    */
+  /**
+   * 同一个点在半分钟内被反复按、而上一次又没让画面变化——这是「点不中」最典型的死循环：
+   * 2026-11-30 那个会话就在 (1360,285) 连按三次，事后从日志里完全看不出「按了没反应」。
+   * 只用来在结果行里说破，不阻止动作——阻止会挡住「连点下一步」这类正常用法。
+   */
+  const pressPoints = new Map()
+  function recordPressPoint(exec, x, y, changed) {
+    const key = exec.agent?.id ?? ''
+    const now = Date.now()
+    const prev = pressPoints.get(key)
+    const near = prev !== undefined && Math.abs(prev.x - x) <= 4 && Math.abs(prev.y - y) <= 4
+      && now - prev.at <= 30_000
+    const count = near ? prev.count + 1 : 1
+    const stuck = near && prev.changed !== undefined && prev.changed <= 0.02
+    pressPoints.set(key, { x, y, at: now, changed, count })
+    return { count, stuck }
+  }
+
   function captureForLog(exec) {
     const capture = captures.get(exec.agent?.id ?? '')
     if (capture === undefined) return {}
@@ -4375,6 +4393,37 @@ export function apply(ctx, config) {
       } else if (typeof hit?.window === 'string' && hit.window.startsWith('DSH computer use')) {
         notes.push(`⚠ 这一点上压着插件自己的浮层「${hit.window}」——已临时让它穿透，但下面那块未必是你要的窗口。`)
       }
+      // 点完这一小块有没有变：0.30.47 起既写进日志，也用来识别「按了没反应还继续按」。
+      // 以前只有一句提示、从不留数——2026-11-30 那次 12 下点击全落在请求点上，
+      // 事后只能靠肉眼猜「按了没反应」。
+      let changeRatio
+      if (settings.verifyClick && before !== undefined && !slipped) {
+        const settle = settings.settleMs > 0 ? Math.min(settings.settleMs, 300) : 150
+        await new Promise((resolve) => { setTimeout(resolve, settle) })
+        const after = await sampleSignature(mapped.screenX, mapped.screenY)
+        changeRatio = signatureChangeRatio(before, after)
+        if (changeRatio !== undefined && changeRatio <= 0.02) {
+          notes.push(missed
+            ? '⚠ 点完这一小块画面没有任何变化，而且落点不在目标里——大概没点中。'
+            : '⚠ 落点在目标里，但这一小块画面没有变化：它可能在别处生效（菜单、对话框、状态栏），也可能本来就不改外观。要看结果就截图。')
+        } else if (changeRatio !== undefined && changeRatio >= 0.35) {
+          notes.push(`⚠ 这一小块有 ${Math.round(changeRatio * 100)}% 的像素变了——界面动得比这张截图新，下一张图再点更稳。`)
+        }
+      } else if (slipped) {
+        notes.push('（这块上面压着插件自己的浮层，跳过「画面有没有变化」的比较。）')
+      }
+      // 命中了一个没有名字的控件：这一下没法确认点对了谁。2026-11-30 那 12 次里有 7 次
+      // 命中的就是这种（ComboBox / Group / 空名字），当时结果行只有类型，模型只能瞎猜。
+      if (hit !== undefined && hit !== null && String(hit.name ?? '').trim().length === 0) {
+        notes.push(`⚠ 这一下命中的是 ${String(hit.controlType ?? '').trim() || '一个'}「<无标题>」——没法确认它是你要的；`
+          + '先用 computer_zoom 看清那一小块，或改用 target/anchor 按名字点。')
+      }
+      // 同一个点短时间反复点、上一次又没让画面变化：说破，别让它再原地试。
+      const repeat = recordPressPoint(exec, mapped.screenX, mapped.screenY, changeRatio)
+      if (repeat.stuck) {
+        notes.push(`⚠ 同一个点 (${mapped.screenX}, ${mapped.screenY}) 半分钟内第 ${repeat.count} 次；上一次点完这一小块没变——`
+          + '大概率没生效。别原地点了：先 zoom 那一块看清是什么，或改用 target/anchor 按名字点。')
+      }
       // 0.30.45：真正按下那一刻的日志——一次按下一条，所以这条写在重试之前。
       // 以前只有一条记录、写在最后，重试会把 requested/hit 覆盖成第二次的值而
       // landed 仍是第一次的，读起来像「请求点在这里、光标落在那儿」的换算错误。
@@ -4394,6 +4443,8 @@ export function apply(ctx, config) {
         cursorBeforeDown,
         hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
         miss: missed,
+        changed: changeRatio,
+        repeatCount: repeat.count,
         snapped: snappedNote.length > 0 && !snapSuppressed,
         cold: treeLooksCold,
         aligned: lastAlignChanged,
@@ -4444,25 +4495,6 @@ export function apply(ctx, config) {
           tookMs: Number.isInteger(retry?.tookMs) ? retry.tookMs : undefined,
           clickSeq: clickSeq += 1,
         })
-      }
-      if (settings.verifyClick && expected !== undefined && before !== undefined) {
-        // 画面被插件自己的浮层挡着时，前后两次采样读到的都是浮层，比较没有意义。
-        if (slipped) notes.push('（这块上面压着插件自己的浮层，跳过「画面有没有变化」的比较。）')
-        else {
-          const settle = settings.settleMs > 0 ? Math.min(settings.settleMs, 300) : 150
-          await new Promise((resolve) => { setTimeout(resolve, settle) })
-          const after = await sampleSignature(mapped.screenX, mapped.screenY)
-          const changed = signatureChangeRatio(before, after)
-          if (changed !== undefined && changed <= 0.02) {
-            notes.push(missed
-              ? '⚠ 点完这一小块画面没有任何变化，而且落点不在目标里——大概没点中。'
-              : '⚠ 落点在目标里，但这一小块画面没有变化：它可能在别处生效（菜单、对话框、状态栏），也可能本来就不改外观。要看结果就截图。')
-          } else if (changed !== undefined && changed >= 0.35) {
-            // A big repaint means the picture the caller is holding is already out of
-            // date in more places than the 15 s rule can see.
-            notes.push(`⚠ 这一小块有 ${Math.round(changed * 100)}% 的像素变了——界面动得比这张截图新，下一张图再点更稳。`)
-          }
-        }
       }
       const label = clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
       // 日志已经在上面的「一次按下一条」里写完了（0.30.45）。这里不再补写汇总记录：
