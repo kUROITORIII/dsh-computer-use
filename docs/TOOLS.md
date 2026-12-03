@@ -1,6 +1,6 @@
 # 工具清单（版本以 `package.json` 为准）
 
-19 个 `computer_*` 工具，全部在 `index.js` 里用 `ctx.tools.register` 注册，名字前缀是常量 `TOOL_PREFIX = 'computer_'`。
+20 个 `computer_*` 工具，全部在 `index.js` 里用 `ctx.tools.register` 注册，名字前缀是常量 `TOOL_PREFIX = 'computer_'`。
 
 **这一页是「细节」，不是每轮都要读的。** 0.30.30 起，模型每轮只带一句工具说明和一段判断表（`GUIDANCE`，约 2.6k 字符，长度随版本变），参数长解释、成本、返回形状、坑都在这里，需要时再读。改工具描述时记住：判断表里删掉哪一条，模型就可能选错工具。
 
@@ -128,7 +128,8 @@ computer_click { anchor: "dsh-pet", dx: 910 }                  # 没有 UIA（ca
 | --- | --- | --- | --- |
 | `computer_files` | `list/read/copy/move/mkdir/delete/download`；读文件前几 KB、下载 URL 到本地 | `action`、`path`、`to`、`recursive`、`overwrite`、`url`、`permanent`、`confirm` | 可用（`delete` 默认挪 `_trash`；`permanent:true` + `confirm:"yes"` 且在白名单里才真删；`move`/`download` 目标存在时默认报错） |
 | `computer_clipboard` | 读/写系统剪贴板 | `action: get\|set`、`text` | 可用 |
-| `computer_progress` | 上报长任务进度：浮窗显示 `[3/8] 正在…`，并追加到 `%DSH_HOME%/computer-use-journal.md` | `step`、`total`、`label` | 可用 |
+| `computer_progress` | 上报长任务进度：浮窗显示 `[3/8] 正在…`，并追加到 `%DSH_HOME%/computer-use-journal.md` | `step`、`total`、`label` | 可用
+| `computer_result` | 记一条「点完之后实际发生了什么」（下载排队/进行中/完成/失败/未知），写进点击日志并用 clickSeq 关联到那次按下；evidence 为空时只允许 unknown | outcome、subject、source、evidence、clickSeq | 可用 |
 | `computer_paused` | 读/切暂停开关 | `action: status\|pause\|resume` | 可用（它就是管这个的；`resume` 只应在用户明确说继续时用） |
 
 ## 五、成本速查

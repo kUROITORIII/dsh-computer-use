@@ -1873,6 +1873,12 @@ export function apply(ctx, config) {
   let lastAlignChanged = false
   /** Per-process click counter, so the first clicks after a restart can be filtered out. */
   let clickSeq = 0
+  /**
+   * 每个会话最近一次真正按下的 clickSeq。
+   * `computer_result` 用它把「结果观察」挂到某一次按下上——观察往往在几十秒之后才写，
+   * 模型未必记得那个序号。
+   */
+  const lastPressByAgent = new Map()
   async function alignWindowTarget(exec) {
     lastAlignChanged = false
     const capture = captures.get(exec.agent?.id ?? '')
@@ -2502,6 +2508,72 @@ export function apply(ctx, config) {
       if (text.length === 0) return { summary: '剪贴板里没有文本。' }
       const clipped = text.length > 8000 ? `${text.slice(0, 8000)}\n…（共 ${text.length} 字，只显示前 8000）` : text
       return { summary: `剪贴板里有 ${text.length} 个字符：\n${clipped}` }
+    },
+  }))
+
+  ctx.effect(() => ctx.tools.register({
+    name: `${TOOL_PREFIX}result`,
+    description: 'Record what actually happened after a click you already made — download queued, file appeared, dialog closed, request failed. '
+      + 'One call = one observation; it lands in the same click log, linked to the press by clickSeq. '
+      + 'Use it whenever "did my click do anything" cannot be answered by the picture around the click point.',
+    parameters: objectSchema({
+      outcome: {
+        type: 'string',
+        enum: ['queued', 'in_progress', 'completed', 'failed', 'unknown'],
+        description: 'What the evidence shows. Use "unknown" when you could not read any evidence at all.',
+      },
+      subject: {
+        type: 'string',
+        description: 'What this is about, e.g. "Trawler · FBX" — so a same-named older file cannot be mistaken for this one.',
+      },
+      source: {
+        type: 'string',
+        description: 'Where you looked: browser download list, launcher queue, the file on disk, a dialog — and "user took over" when you are reporting what the person did.',
+      },
+      evidence: {
+        type: 'string',
+        description: 'The concrete thing you saw: task id, file path, queue row, status text. Required for any outcome other than unknown.',
+      },
+      clickSeq: {
+        type: 'integer',
+        description: 'Which press this belongs to. Defaults to this session\'s most recent press.',
+      },
+    }, ['outcome', 'subject', 'source']),
+    output: {
+      schema: SUMMARY_VALUE_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: value.summary }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const outcome = ['queued', 'in_progress', 'completed', 'failed', 'unknown'].includes(String(args?.outcome ?? '').trim())
+        ? String(args.outcome).trim()
+        : 'unknown'
+      const subject = String(args?.subject ?? '').trim().slice(0, 200)
+      const source = String(args?.source ?? '').trim().slice(0, 200)
+      const evidence = String(args?.evidence ?? '').trim().slice(0, 600)
+      // 复核要求的硬约束：没有证据就不许写「成功/进行中/失败」——
+      // 只补字段而不读证据时，结论只能是 unknown。
+      if (outcome !== 'unknown' && evidence.length === 0) {
+        throw new Error(`没记：outcome 写的是「${outcome}」，但 evidence 是空的。`
+          + '没读到证据就只能写 outcome:"unknown"，或者先去看下载队列/文件，把看到的东西写进 evidence。')
+      }
+      const agent = exec.agent?.id ?? ''
+      const seq = Number.isInteger(args?.clickSeq) ? args.clickSeq : lastPressByAgent.get(agent)
+      logClick({
+        at: new Date().toISOString(),
+        agent,
+        kind: 'result',
+        clickSeq: seq,
+        outcome,
+        subject,
+        source,
+        evidence: evidence.length > 0 ? evidence : undefined,
+      })
+      const link = seq === undefined ? '还没有可关联的按下' : `关联到第 ${seq} 次按下`
+      return {
+        summary: `已记下结果观察：${outcome}（${link}）。`
+          + (outcome === 'unknown' ? ' 记的是 unknown：等看到下载队列或文件再补一条。' : ''),
+      }
     },
   }))
 
@@ -3818,6 +3890,10 @@ export function apply(ctx, config) {
   function logClick(record) {
     try {
       appendFileSync(CLICK_LOG_PATH, `${JSON.stringify(record)}\n`, 'utf8')
+      // 只有「真的按下」的记录才更新「最近一次按下」：被拒的记录（pressed:0）和结果观察都不算。
+      if (record?.attempt !== undefined && record.pressed !== 0 && typeof record.clickSeq === 'number') {
+        lastPressByAgent.set(record.agent ?? '', record.clickSeq)
+      }
     } catch { /* diagnostics only */ }
   }
 
