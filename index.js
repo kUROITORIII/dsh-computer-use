@@ -1883,7 +1883,7 @@ export function apply(ctx, config) {
    * 只看编号分不清「这次的第 7 次」和「上一次加载的第 7 次」——所以每条记录都带
    * `runId`，每次按下再带一个全局唯一的 `pressId = runId:agent:clickSeq`。
    */
-  const runId = randomUUID().slice(0, 8)
+  const runId = randomUUID()
   /**
    * 这次运行里真正发生过的按下：`agent + '\u0000' + clickSeq` → { pressId, pressed }。
    *
@@ -2530,7 +2530,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}result`,
     description: 'Record what actually happened after a click you already made — download queued, file appeared, dialog closed, request failed. '
-      + 'One call = one observation; it lands in the same click log, linked to the press by clickSeq. '
+      + 'One call = one observation; it lands in the same click log, linked to the press by the pressId the click printed. '
       + 'Use it whenever "did my click do anything" cannot be answered by the picture around the click point.',
     parameters: objectSchema({
       outcome: {
@@ -2554,9 +2554,14 @@ export function apply(ctx, config) {
       },
       clickSeq: {
         type: 'integer',
-        description: 'Which press this belongs to: the clickSeq printed by the click you are reporting. '
-          + 'Omit it when you cannot tell which press caused this — the observation is then recorded without a link, '
-          + 'which is better than attaching it to the next press (opening a queue is also a press).',
+        description: 'Older form of the press id: the clickSeq the click printed. Validated against this session, this plugin run '
+          + 'and a real press (a refused pressed:0 record is rejected). Prefer pressId.',
+      },
+      pressId: {
+        type: 'string',
+        description: 'The pressId the click printed — the exact press this observation belongs to. Pass it back verbatim; '
+          + 'it is validated against this session and this plugin run. Give neither this nor clickSeq when you cannot tell '
+          + 'which press caused the observation: it is then recorded without a link, which beats attaching it to the next press.',
       },
     }, ['outcome', 'subject', 'source']),
     output: {
@@ -2579,23 +2584,40 @@ export function apply(ctx, config) {
       }
       const agent = exec.agent?.id ?? ''
       // 显式给的编号必须**属于这个 agent、这次运行、而且真的按下去过**。
-      // 复核点名的三条错路：另一个会话的编号、`pressed:0` 的拒绝记录、重载前的同号。
+      // 复核点名的四类错路：另一个会话的编号、`pressed:0` 的拒绝记录、重载前的同号，
+      // 以及「同 agent 在重载前后都出现的第 1 号」——所以优先认完整的 pressId（内含 runId）。
+      const wantedPressId = typeof args?.pressId === 'string' ? args.pressId.trim() : ''
       const wanted = args?.clickSeq
       let seq
       let pressId
-      if (wanted !== undefined && wanted !== null) {
+      if (wantedPressId.length > 0) {
+        const entry = [...pressIndex.entries()].find(([, value]) => value.pressId === wantedPressId)
+        if (entry === undefined) {
+          throw new Error(`没记：这个 pressId 不在这次运行里：${wantedPressId}。`
+            + '插件重载后 runId 与编号都会变，旧回执不能再用；请从这次点击结果里抄一个，或者不传（不关联按下）。')
+        }
+        const [key, value] = entry
+        if (!key.startsWith(`${agent}\u0000`)) {
+          throw new Error('没记：这个 pressId 属于**另一个会话**（agent）——结果不能挂在别人的按下上。')
+        }
+        if (value.pressed === 0) {
+          throw new Error('没记：这个 pressId 是「拒绝记录」（pressed:0）——那一下没有真的按下去，结果不能挂在它上面。')
+        }
+        pressId = value.pressId
+        seq = Number(key.slice(key.lastIndexOf('\u0000') + 1))
+      } else if (wanted !== undefined && wanted !== null) {
         if (!Number.isInteger(wanted) || wanted <= 0) {
           throw new Error(`没记：clickSeq 要么是点击结果行里给的那个正整数，要么不传（不关联按下）。收到的是 ${JSON.stringify(wanted)}。`)
         }
         const known = pressIndex.get(pressKey(agent, wanted))
         if (known === undefined) {
           throw new Error(`没记：第 ${wanted} 次按下不在这次运行里。`
-            + '插件重载后编号会从 1 重来，旧日志里的同号不能拿来用；请从这次点击结果里的「clickSeq」抄一个，'
-            + '或者不传 clickSeq（那样这条观察就不关联任何一次按下）。')
+            + '插件重载后编号会从 1 重来，旧日志里的同号不能拿来用；请从这次点击结果里的「pressId」抄一个，'
+            + '或者不传（那条观察就不关联任何一次按下）。')
         }
         if (known.pressed === 0) {
           throw new Error(`没记：第 ${wanted} 条是「拒绝记录」（pressed:0）——那一下没有真的按下去，`
-            + '结果不能挂在它上面。换成真正按下那一条的编号，或者不传 clickSeq。')
+            + '结果不能挂在它上面。换成真正按下那一条的编号，或者不传。')
         }
         seq = wanted
         pressId = known.pressId
@@ -2613,12 +2635,14 @@ export function apply(ctx, config) {
       })
       // 复核要求：只有真的写进磁盘才许说「已记下」；写失败要把内容原样还回去，别让它以为记过了。
       if (!wrote) {
-        throw new Error('观察没落盘：点击日志写不进去（' + CLICK_LOG_PATH + '）。内容没丢，先抄走：'
+        throw new Error('观察没落盘：点击日志写不进去（' + CLICK_LOG_PATH + '）。'
+          + '下面是我收到的内容（**已按长度截断**），连同关联标识一起抄走再重试：'
           + `outcome=${outcome}；subject=${subject}；source=${source}`
-          + `${evidence.length > 0 ? `；evidence=${evidence}` : ''}。别当作已经记过。`)
+          + `${evidence.length > 0 ? `；evidence=${evidence}` : ''}`
+          + `${pressId === undefined ? '；关联：无' : `；关联：pressId=${pressId}`}。别当作已经记过。`)
       }
       const link = seq === undefined
-        ? '这次没有关联到按下（要关联就在下一次带上点击结果里的 clickSeq）'
+        ? '这次没有关联到按下（要关联就把点击结果里的 pressId 带上）'
         : `关联到第 ${seq} 次按下（pressId ${pressId}）`
       return {
         summary: `已记下结果观察：${outcome}（已落盘；${link}）。`
@@ -3596,17 +3620,41 @@ export function apply(ctx, config) {
   /**
    * 「指针现在压着的是不是那个控件」。
    *
-   * - `ok`：名字对得上，或命中矩形整个落在目标矩形里——点仍在这个控件上。
-   * - `different`：压着另一个有名字的控件，且它的矩形和目标不相交——不能按。
+   * - `ok`：名字对得上；或命中矩形落在目标框里、且它只是目标的无名/文本类子元素，
+   *   或祖先链里能找到目标（行内按钮、图标这类真子元素）。
+   * - `different`：压着**另一个有名字的可操作控件**——哪怕它的矩形整个落在目标框里
+   *   ——或者压着一个与目标不相交的具名控件。这两种都不能按。
    * - `unknown`：看不清（无名容器、根窗口、量不到矩形）——交给调用方定。
+   *
+   * 0.30.52 修的是复核点出的洞：旧写法先拿 `hitInsideExpected` 判 ok，于是
+   * 「原位同框把『保存』换成『删除』」会通过——新按钮的框包含探测点，矩形包含恒真，
+   * 「名字不同」这件最要紧的事被跳过了。现在具名可操作控件放在包含判定**之前**。
    */
-  function judgeHoverHit(hit, expected, expectedLabel, shotArea) {
+  function judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName) {
     const rect = hitRect(hit)
     if (rect === undefined) return 'unknown'
     if (hitLabel(hit) === expectedLabel) return 'ok'
-    if (hitInsideExpected(rect, expected)) return 'ok'
     if (shotArea > 0 && rect.width * rect.height >= shotArea * 0.9) return 'unknown'
     const name = typeof hit?.name === 'string' ? hit.name.trim() : ''
+    const kind = String(hit?.controlType ?? '')
+    const wanted = typeof expectedName === 'string' ? expectedName.trim() : ''
+    const ancestors = Array.isArray(hit?.ancestors) ? hit.ancestors : []
+    const underExpected = ancestors.some((entry) => {
+      const ancestorName = typeof entry?.name === 'string' ? entry.name.trim() : ''
+      return `${String(entry?.type ?? '元素')}「${ancestorName.length > 0 ? ancestorName : '<无标题>'}」` === expectedLabel
+    })
+    if (underExpected) return 'ok'
+    // 名字不同的具名控件：**可操作**的一律算冲突；不可操作的那些（Chromium 常把按钮
+    // 报成 Group/Pane，WinForms 的按钮也报 Pane）只有「明显小于目标、整块塞在里面」
+    // 才当子元素放行——同框替换必然不满足这个，于是也能拦住。
+    if (name.length > 0 && name !== wanted) {
+      if (CONTROL_HIT_TYPES.has(kind)) return 'different'
+      const strictlyInside = rect.x > expected.x + 2 && rect.y > expected.y + 2
+        && rect.x + rect.width < expected.x + expected.width - 2
+        && rect.y + rect.height < expected.y + expected.height - 2
+      if (!strictlyInside) return 'different'
+    }
+    if (hitInsideExpected(rect, expected)) return 'ok'
     if (name.length === 0) return 'unknown'
     const overlaps = rect.x < expected.x + expected.width && rect.x + rect.width > expected.x
       && rect.y < expected.y + expected.height && rect.y + rect.height > expected.y
@@ -3624,14 +3672,17 @@ export function apply(ctx, config) {
    * 由调用方在结果里标 `hoverUnconfirmed`。DSH 这类 Chromium 窗口的命中经常只
    * 回一个 Group 容器，把「看不清」当「错」会把日常点击变成猜谜。
    */
-  async function hoverVerifyTarget(exec, expected, expectedLabel, point) {
+  async function hoverVerifyTarget(exec, expected, expectedLabel, point, expectedName) {
     const startedAt = Date.now()
     const capture = captures.get(exec.agent?.id ?? '')
     const shotArea = (capture?.screenWidth ?? 0) * (capture?.screenHeight ?? 0)
     await host.request('click', { x: point.x, y: point.y, button: 'move' })
     let hit = await probeHit(point.x, point.y, true)
     let rect = hitRect(hit)
-    let verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea)
+    let verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName)
+    // 复核要求：只有**两次样本都支持目标**、且矩形稳定，才许说「两次命中一致」。
+    const firstVerdict = verdict
+    const firstRect = rect
     let stable = false
     let probes = 1
     const deadline = startedAt + HOVER_BUDGET_MS
@@ -3645,13 +3696,16 @@ export function apply(ctx, config) {
         && rect.width === nextRect.width && rect.height === nextRect.height
       hit = next
       rect = nextRect
-      verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea)
+      verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName)
     }
+    const consistent = firstVerdict === 'ok' && verdict === 'ok' && stable
     return {
       verdict,
       hit,
       rect,
       stable,
+      consistent,
+      firstVerdict,
       probes,
       elapsedMs: Date.now() - startedAt,
       label: hitLabel(hit),
@@ -4383,6 +4437,8 @@ export function apply(ctx, config) {
       let where
       let expected
       let expectedLabel = ''
+      /** `target` 解析出来的控件名：悬停复核要比「名字是不是同一个」，不能只比拼好的标签。 */
+      let expectedControlName = ''
       let snappedNote = ''
       /** Snap was computed but deliberately not applied (would have moved onto a neighbour). */
       let snapSuppressed = false
@@ -4405,6 +4461,7 @@ export function apply(ctx, config) {
         const found = await resolveTarget(targetSpec, exec)
         expected = found.rect
         expectedLabel = `${found.type}「${found.name}」`
+        expectedControlName = found.name
         const centre = rectCentre(found.rect)
         mapped = { screenX: centre.x, screenY: centre.y, mapped: true, ageMs: 0 }
         aimed = { x: centre.x, y: centre.y }
@@ -4536,18 +4593,22 @@ export function apply(ctx, config) {
       }
       // 危险动作要第二个来源的确认：名字里带"删除/覆盖/发送"这一类词时，没 confirm 就不点。
       // 只用在 click 上（键盘不动），名单短，宁可漏不可滥——一直弹的护栏会被第一个遇到它的人关掉。
-      if (args.button !== 'move' && args.confirm !== 'yes') {
+      // 0.30.52：抽成函数，悬停复核改了「最终命中」之后要**再查一次**——复核点名的漏点：
+      // 旧写法只在移针之前查，那时 aimedName 还是旧元素的名字。
+      const dangerRefusal = () => {
+        if (args.button === 'move' || args.confirm === 'yes') return undefined
         // 两个来源都要看：调用方指的那一行（target / anchor 的名字），以及落点下
         // 真被按到的控件名——anchor 的 dx/dy 完全可能正好挪到一个「删除」按钮上。
         const guardText = [expectedLabel, aimedName].filter(text => text.length > 0).join(' ')
         const guard = guardText.length > 0
           ? DANGER_WORDS.find(word => guardText.toLowerCase().includes(word.toLowerCase()))
           : undefined
-        if (guard !== undefined) {
-          throw new Error(`没点：这一步的目标是 ${guardText}，名字里有「${guard}」，可能是不可逆的动作。`
-            + '确认要执行就给这一步加 confirm:"yes"；想先看清楚就加 button:"move"（只移指针、回报命中，不按下）。')
-        }
+        if (guard === undefined) return undefined
+        return `没点：这一步的目标是 ${guardText}，名字里有「${guard}」，可能是不可逆的动作。`
+          + '确认要执行就给这一步加 confirm:"yes"；想先看清楚就加 button:"move"（只移指针、回报命中，不按下）。'
       }
+      const refusalAtAim = dangerRefusal()
+      if (refusalAtAim !== undefined) throw new Error(refusalAtAim)
       // A9｜目标被别的东西盖住时，target/anchor 照样按矩形中心点下去——「落点在目标里」
       // 对它们恒真，护栏查的也是目标的名字，不是真被按到的那个。真按之前看一眼这一点
       // 上压着什么：命中另一个可交互控件、且和目标的矩形完全不相交，就是被盖住了。
@@ -4578,7 +4639,7 @@ export function apply(ctx, config) {
       if (args.button !== 'move' && targetSpec !== undefined && expected !== undefined && settings.hoverVerify) {
         const point = { x: mapped.screenX, y: mapped.screenY }
         if (needsHoverVerify(expected, point, imageScaleFor(exec.agent?.id))) {
-          hoverReport = await hoverVerifyTarget(exec, expected, expectedLabel, point)
+          hoverReport = await hoverVerifyTarget(exec, expected, expectedLabel, point, expectedControlName)
           const hoverLog = {
             verdict: hoverReport.verdict,
             label: hoverReport.label,
@@ -4605,13 +4666,17 @@ export function apply(ctx, config) {
             })
             throw new Error(`没点：悬停复核发现指针现在压着的是 ${hoverReport.label}，不是 ${expectedLabel}`
               + `（${hoverReport.probes} 次命中、${hoverReport.elapsedMs} ms 都没对上）——这一下没有按下。`
-              + '先截图看清现状；要点的东西真不在原位就重新定位，或者改用 anchor/within 把候选缩小。')
+              + '先截图看清现状；如果那里现在已经是另一个按钮（比如原位换成了「删除」），'
+              + '要按就用它的**新名字**重新 target，别拿旧名字再试。')
           }
           // 悬停之后压着的那个才是「真会被按到的」：护栏与遮挡判断都改用这一次的结果。
           aimedHit = hoverReport.hit
           aimedRect = hitRect(hoverReport.hit)
           aimedKind = String(hoverReport.hit?.controlType ?? '')
           aimedName = guardLabel(hoverReport.hit)
+          // 命中换了人：危险词按**最终命中**再查一次（复核点名的漏点）。
+          const refusalAfterHover = dangerRefusal()
+          if (refusalAfterHover !== undefined) throw new Error(refusalAfterHover)
         }
       }
       if (args.button === 'move') {
@@ -4696,11 +4761,12 @@ export function apply(ctx, config) {
         if (hoverReport.verdict === 'unknown') {
           notes.push(`⚠ 悬停复核没看清这一点上压着什么（读到 ${hoverReport.label}，${hoverReport.probes} 次命中 / ${hoverReport.elapsedMs} ms）——`
             + '这一下照常按了，但「按下前指的是不是它」没有确认。要看结果就截图。')
-        } else if (!hoverReport.stable) {
-          notes.push('⚠ 悬停后两次命中的矩形不一样（界面正在动）——这一下已经按了，但按之前没能确认位置稳定。')
+        } else if (!hoverReport.consistent) {
+          notes.push(`⚠ 悬停复核没有拿到「两次样本都命中目标且矩形一致」（读到 ${hoverReport.label}，`
+            + `${hoverReport.probes} 次样本 / ${hoverReport.elapsedMs} ms）——这一下照常按了，但不算确认通过。`)
         } else {
           // 通过时也只留一行：不然「悬停到底跑没跑」事后只能从 JSONL 里翻。
-          notes.push(`悬停复核通过：指针停在 ${hoverReport.label}，${hoverReport.probes} 次命中一致（${hoverReport.elapsedMs} ms）。`)
+          notes.push(`悬停复核通过：指针停在 ${hoverReport.label}，两次样本都命中且矩形一致（${hoverReport.elapsedMs} ms）。`)
         }
       }
       if (treeLooksCold) {
@@ -4761,7 +4827,8 @@ export function apply(ctx, config) {
       // landed 仍是第一次的，读起来像「请求点在这里、光标落在那儿」的换算错误。
       const pressLog = captureForLog(exec)
       const pressOneSeq = clickSeq += 1
-      logClick({
+      // 复核要求：日志写失败要能看出来——「已按下但没有可引用的编号」和「没按下」是两件事。
+      const firstLogged = logClick({
         at: new Date().toISOString(),
         agent: exec.agent?.id ?? '',
         input,
@@ -4794,7 +4861,14 @@ export function apply(ctx, config) {
         tookMs: Number.isInteger(first?.tookMs) ? first.tookMs : undefined,
         clickSeq: pressOneSeq,
       })
+      if (!firstLogged) {
+        notes.push('⚠ 已经按下，但这条点击日志写入失败——这一下**没有可引用的编号**；'
+          + '别因为查不到编号就再点一次，先截图确认结果。')
+      }
       let retried = false
+      /** 补点那一拍的编号与落盘结果，回执里要引用**实际分配**的号（复核点名：别按首击号 +1 推算）。 */
+      let retrySeq
+      let retryLogged = false
       let finalHit = hit
       if (missed && settings.retryOnMiss && button === 'left' && clicks === 1 && expected !== undefined
         && !hitInteractive) {
@@ -4814,6 +4888,7 @@ export function apply(ctx, config) {
             ? `指针没停在 (${centre.x}, ${centre.y})（实测 ${retry.cursor?.x},${retry.cursor?.y}）`
             : '读不到光标位置'
           notes.push(`补点被拒：${why}——这一下没有按下。`)
+          const retryRefusedSeq = clickSeq += 1
           logClick({
             at: new Date().toISOString(),
             agent: exec.agent?.id ?? '',
@@ -4832,7 +4907,7 @@ export function apply(ctx, config) {
             cold: treeLooksCold,
             aligned: lastAlignChanged,
             ageMs: mapped.ageMs ?? 0,
-            clickSeq: clickSeq += 1,
+            clickSeq: retryRefusedSeq,
           })
         } else {
         retried = true
@@ -4846,7 +4921,8 @@ export function apply(ctx, config) {
             ? { x: retry.cursorX, y: retry.cursorY }
             : undefined)
         const retryMeasured = retryCursor !== undefined
-        logClick({
+        retrySeq = clickSeq += 1
+        retryLogged = logClick({
           at: new Date().toISOString(),
           agent: exec.agent?.id ?? '',
           input,
@@ -4868,8 +4944,11 @@ export function apply(ctx, config) {
           aligned: lastAlignChanged,
           ageMs: mapped.ageMs ?? 0,
           tookMs: Number.isInteger(retry?.tookMs) ? retry.tookMs : undefined,
-          clickSeq: clickSeq += 1,
+          clickSeq: retrySeq,
         })
+        if (!retryLogged) {
+          notes.push('⚠ 补点已经按下，但这条点击日志写入失败——补点这一下没有可引用的编号。')
+        }
         }
       }
       const label = clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
@@ -4881,10 +4960,17 @@ export function apply(ctx, config) {
         presence.pill(finalHit.window.trim().slice(0, 60), settings.pillCorner, 4000)
       }
       const landedText = landed === undefined ? '落点未知（没测到光标）' : `落点 (${landed.x}, ${landed.y})`
-      // 复核要的「回执里给一个能直接引用的按下 ID」：模型不必记序号，抄这一行就行。
+      // 复核要的「回执里给一个能直接引用的按下 ID」：给**完整 pressId**（runId 是完整 UUID），
+      // 模型不必记序号，抄这一行给 computer_result 就行；重载后同号也不会串到上一次。
+      const pressIdOf = (seq) => `${runId}:${exec.agent?.id ?? ''}:${seq}`
       const seqText = retried
-        ? `按下 clickSeq ${pressOneSeq}（落空）→ ${pressOneSeq + 1}（重试）`
-        : `按下 clickSeq ${pressOneSeq}`
+        ? (firstLogged && retryLogged
+          ? `按下 clickSeq ${pressOneSeq}（落空，pressId ${pressIdOf(pressOneSeq)}）`
+            + ` → ${retrySeq}（重试，pressId ${pressIdOf(retrySeq)}）`
+          : '按下成功，但日志写入失败——这一下**没有可引用的编号**，别因此重按')
+        : (firstLogged
+          ? `按下 clickSeq ${pressOneSeq}；pressId ${pressIdOf(pressOneSeq)}`
+          : '按下成功，但日志写入失败——这一下**没有可引用的编号**，别因此重按')
       return `${label} ${button} at ${where}.${snappedNote}`
         + `${notes.length > 0 ? `\n${notes.join('\n')}` : ''}`
         + `\n${landedText}；${hitLine(finalHit)}；${seqText}`
