@@ -95,7 +95,7 @@ const KNOWN_SETTINGS = new Set([
   'dockWindow', 'windowMode', 'dockWidth', 'dockHeight', 'dockMargin', 'clickPreview', 'previewMs',
   'settleMs', 'dedupeShots', 'changeRect', 'stepPauseMs', 'sequenceMaxSteps', 'uiaMinControls',
   'coordinateTtlMs', 'hotkey', 'hotkeyMode', 'dockHotkey', 'hotkeyPrompt',
-  'clickSnap', 'snapRadius', 'verifyClick', 'retryOnMiss',
+  'clickSnap', 'snapRadius', 'verifyClick', 'retryOnMiss', 'hoverVerify',
   'shotDir', 'keepShots', 'previewCorner', 'previewFollow', 'pillCorner',
   'cardWidth', 'cardHeight', 'cardMargin', 'previewShotMs', 'zoomMaxSide', 'ocrMaxLines', 'ocrFallbackLines',
   'pauseHotkey', 'dockIdleMs',
@@ -310,6 +310,7 @@ export const Config = z.object({
   snapRadius: numberField(24, '吸附半径（像素）'),
   verifyClick: boolField(true, '点击后核对落点，并检查画面是否真的变了'),
   retryOnMiss: boolField(true, '落点没进目标控件时，按控件中心自动重试一次'),
+  hoverVerify: boolField(true, '按名字点（target）之前先把指针移过去、再确认压着的仍是那个控件；对不上就不按'),
   zoomMaxSide: numberField(2000, '单次放大（zoom）的最长边'),
   uiaMinControls: numberField(3, '可操作控件少于这个数才退回 OCR/截图'),
   ocrFallbackLines: numberField(6, 'OCR 至少读出几行才代替截图'),
@@ -392,6 +393,10 @@ function resolveSettings(config) {
     snapRadius: Number.isInteger(raw.snapRadius) ? Math.min(Math.max(raw.snapRadius, 6), 80) : 24,
     verifyClick: raw.verifyClick !== false,
     retryOnMiss: raw.retryOnMiss !== false,
+    // C2' 悬停复核：只对 target 生效（0.30.50）。代价是一次移针 + 两次命中探测
+    // （实测 60–200 ms），换来的是「指针被拽到隔壁按钮」这类误点根本不按下去。
+    // 命中看不清时放行并在结果里如实标（见 hoverVerifyTarget 的注释）。
+    hoverVerify: raw.hoverVerify !== false,
     // The longest side a zoom may ask for, so one call cannot ask for the desktop.
     zoomMaxSide: Number.isInteger(raw.zoomMaxSide) ? Math.min(Math.max(raw.zoomMaxSide, 40), 8_000) : 2_000,
     // OCR lines are listed at ~15 tokens each; a screenshot is ~1.8k. Past this
@@ -3503,6 +3508,111 @@ export function apply(ctx, config) {
     return parts.join(' ')
   }
 
+  /* ------------------------------------------------------------------ *
+   * C2' 悬停复核（0.30.50，PLAN-click-accuracy-v2 第二节）
+   * ------------------------------------------------------------------ */
+
+  /** 模型所见图像与屏幕像素的比例（1 = 没下采样）。 */
+  function imageScaleFor(agentId) {
+    const capture = captures.get(agentId ?? '')
+    const screenWidth = capture?.screenWidth ?? 0
+    const imageWidth = capture?.imageWidth ?? screenWidth
+    if (!(screenWidth > 0) || !(imageWidth > 0)) return 1
+    return imageWidth / screenWidth
+  }
+
+  /** 触发阈值，按模型所见图像的像素算（PLAN v2.2 第二节的 32 px / 8 px）。 */
+  const HOVER_SMALL_SIDE_PX = 32
+  const HOVER_EDGE_GAP_PX = 8
+  const HOVER_STEP_MS = 60
+  const HOVER_BUDGET_MS = 180
+
+  /**
+   * 这个目标要不要先悬停再核一次。
+   *
+   * 只在小目标、或瞄准点离控件边缘很近时才核：隔壁按钮误触就出在这两类
+   * （PIT-16：文档面板的 ▾ 和 A- 只隔 30 px）。大按钮每次都加一次移针只是变慢。
+   */
+  function needsHoverVerify(expected, point, scale) {
+    if (expected === undefined) return false
+    if (Math.min(expected.width, expected.height) * scale < HOVER_SMALL_SIDE_PX) return true
+    const gapX = Math.min(Math.abs(point.x - expected.x), Math.abs(point.x - (expected.x + expected.width)))
+    const gapY = Math.min(Math.abs(point.y - expected.y), Math.abs(point.y - (expected.y + expected.height)))
+    return Math.min(gapX, gapY) * scale <= HOVER_EDGE_GAP_PX
+  }
+
+  /** 命中矩形是否整个落在这个控件里（允许 1 px 边界误差）。 */
+  function hitInsideExpected(rect, expected) {
+    return rect !== undefined && rect.x >= expected.x - 1 && rect.y >= expected.y - 1
+      && rect.x + rect.width <= expected.x + expected.width + 1
+      && rect.y + rect.height <= expected.y + expected.height + 1
+  }
+
+  /**
+   * 「指针现在压着的是不是那个控件」。
+   *
+   * - `ok`：名字对得上，或命中矩形整个落在目标矩形里——点仍在这个控件上。
+   * - `different`：压着另一个有名字的控件，且它的矩形和目标不相交——不能按。
+   * - `unknown`：看不清（无名容器、根窗口、量不到矩形）——交给调用方定。
+   */
+  function judgeHoverHit(hit, expected, expectedLabel, shotArea) {
+    const rect = hitRect(hit)
+    if (rect === undefined) return 'unknown'
+    if (hitLabel(hit) === expectedLabel) return 'ok'
+    if (hitInsideExpected(rect, expected)) return 'ok'
+    if (shotArea > 0 && rect.width * rect.height >= shotArea * 0.9) return 'unknown'
+    const name = typeof hit?.name === 'string' ? hit.name.trim() : ''
+    if (name.length === 0) return 'unknown'
+    const overlaps = rect.x < expected.x + expected.width && rect.x + rect.width > expected.x
+      && rect.y < expected.y + expected.height && rect.y + rect.height > expected.y
+    return overlaps ? 'unknown' : 'different'
+  }
+
+  /**
+   * 把指针移到这一点，然后连看几次「压着什么」。
+   *
+   * 为什么要先移过去再看：`resolveTarget` 拿到的矩形是「找到它那一刻」的布局；
+   * 指针一进去，tooltip、hover 底色、展开的菜单都可能让界面重排，而真正的按下
+   * 发生在移针之后。这一步只回答「现在还压着它吗」。
+   *
+   * 最快 60 ms 一次，读不清最多看到 180 ms；判不了就不硬撑——**看不清时放行**，
+   * 由调用方在结果里标 `hoverUnconfirmed`。DSH 这类 Chromium 窗口的命中经常只
+   * 回一个 Group 容器，把「看不清」当「错」会把日常点击变成猜谜。
+   */
+  async function hoverVerifyTarget(exec, expected, expectedLabel, point) {
+    const startedAt = Date.now()
+    const capture = captures.get(exec.agent?.id ?? '')
+    const shotArea = (capture?.screenWidth ?? 0) * (capture?.screenHeight ?? 0)
+    await host.request('click', { x: point.x, y: point.y, button: 'move' })
+    let hit = await probeHit(point.x, point.y, true)
+    let rect = hitRect(hit)
+    let verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea)
+    let stable = false
+    let probes = 1
+    const deadline = startedAt + HOVER_BUDGET_MS
+    while (verdict !== 'different' && !(verdict === 'ok' && stable) && Date.now() < deadline) {
+      await new Promise((resolve) => { setTimeout(resolve, HOVER_STEP_MS) })
+      const next = await probeHit(point.x, point.y, true)
+      probes += 1
+      const nextRect = hitRect(next)
+      stable = rect !== undefined && nextRect !== undefined
+        && rect.x === nextRect.x && rect.y === nextRect.y
+        && rect.width === nextRect.width && rect.height === nextRect.height
+      hit = next
+      rect = nextRect
+      verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea)
+    }
+    return {
+      verdict,
+      hit,
+      rect,
+      stable,
+      probes,
+      elapsedMs: Date.now() - startedAt,
+      label: hitLabel(hit),
+    }
+  }
+
   /**
    * `target` accepts a bare string (treated as text) or `{text, role, path, window}`.
    * A string is the common case: "click the 保存 button" without guessing a pixel.
@@ -4394,6 +4504,52 @@ export function apply(ctx, config) {
         const refusal = await foregroundRefusal(exec, actingHandle(exec, args))
         if (refusal !== undefined) throw new Error(refusal)
       }
+      // 0.30.50（C2'）：按名字点之前，先把指针移过去再看一眼。
+      // 「决定要不要点」和「按下那一刻指针还在不在」（guardAt，0.30.46）是两件事：
+      // 这一步只管前者——悬停会让 tooltip/菜单/底色出现，界面可能在这期间重排，
+      // 而 resolveTarget 的矩形是更早那一刻量到的。
+      // 只对 target 生效：纯坐标没有独立期望；anchor 带 dx/dy 时只能证明标签位置，
+      // 证明不了旁边那个开关的身份（复核第 2 轮的意见）。
+      let hoverReport
+      if (args.button !== 'move' && targetSpec !== undefined && expected !== undefined && settings.hoverVerify) {
+        const point = { x: mapped.screenX, y: mapped.screenY }
+        if (needsHoverVerify(expected, point, imageScaleFor(exec.agent?.id))) {
+          hoverReport = await hoverVerifyTarget(exec, expected, expectedLabel, point)
+          const hoverLog = {
+            verdict: hoverReport.verdict,
+            label: hoverReport.label,
+            rect: hoverReport.rect,
+            stable: hoverReport.stable,
+            probes: hoverReport.probes,
+            elapsedMs: hoverReport.elapsedMs,
+          }
+          if (hoverReport.verdict === 'different') {
+            // 拒绝也留一条：复核要求「已请求、实际按下 0 次」可查。
+            logClick({
+              at: new Date().toISOString(),
+              agent: exec.agent?.id ?? '',
+              input,
+              attempt: 1,
+              ...captureForLog(exec),
+              aimed,
+              expected,
+              requested: point,
+              pressed: 0,
+              aborted: 'hover-mismatch',
+              hover: hoverLog,
+              clickSeq: clickSeq += 1,
+            })
+            throw new Error(`没点：悬停复核发现指针现在压着的是 ${hoverReport.label}，不是 ${expectedLabel}`
+              + `（${hoverReport.probes} 次命中、${hoverReport.elapsedMs} ms 都没对上）——这一下没有按下。`
+              + '先截图看清现状；要点的东西真不在原位就重新定位，或者改用 anchor/within 把候选缩小。')
+          }
+          // 悬停之后压着的那个才是「真会被按到的」：护栏与遮挡判断都改用这一次的结果。
+          aimedHit = hoverReport.hit
+          aimedRect = hitRect(hoverReport.hit)
+          aimedKind = String(hoverReport.hit?.controlType ?? '')
+          aimedName = guardLabel(hoverReport.hit)
+        }
+      }
       if (args.button === 'move') {
         await host.request('click', { x: mapped.screenX, y: mapped.screenY, button: 'move' })
         // 只看不动也是「在这一点上要知道压着什么」的场合：给了这一行，
@@ -4472,6 +4628,17 @@ export function apply(ctx, config) {
         ? first.hitAfter
         : await probeHit(mapped.screenX, mapped.screenY, true)
       const notes = []
+      if (hoverReport !== undefined) {
+        if (hoverReport.verdict === 'unknown') {
+          notes.push(`⚠ 悬停复核没看清这一点上压着什么（读到 ${hoverReport.label}，${hoverReport.probes} 次命中 / ${hoverReport.elapsedMs} ms）——`
+            + '这一下照常按了，但「按下前指的是不是它」没有确认。要看结果就截图。')
+        } else if (!hoverReport.stable) {
+          notes.push('⚠ 悬停后两次命中的矩形不一样（界面正在动）——这一下已经按了，但按之前没能确认位置稳定。')
+        } else {
+          // 通过时也只留一行：不然「悬停到底跑没跑」事后只能从 JSONL 里翻。
+          notes.push(`悬停复核通过：指针停在 ${hoverReport.label}，${hoverReport.probes} 次命中一致（${hoverReport.elapsedMs} ms）。`)
+        }
+      }
       if (treeLooksCold) {
         notes.push('⚠ 这一点上无障碍树还没建好（命中返回的是盖满窗口的容器），这一下没有做落点核对；要确认结果就截图看。'
           + `对齐：${lastAlignChanged ? '这次把窗口切到了前台' : '本来就在前台'}。`)
@@ -4542,6 +4709,16 @@ export function apply(ctx, config) {
         landed: landedMeasured ? landed : undefined,
         landedMissing: landedMeasured ? undefined : true,
         cursorBeforeDown,
+        hover: hoverReport === undefined
+          ? undefined
+          : {
+            verdict: hoverReport.verdict,
+            label: hoverReport.label,
+            rect: hoverReport.rect,
+            stable: hoverReport.stable,
+            probes: hoverReport.probes,
+            elapsedMs: hoverReport.elapsedMs,
+          },
         hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
         miss: missed,
         changed: changeRatio,
