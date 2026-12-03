@@ -251,8 +251,21 @@ public static class DshWin
         SendInput(1, new INPUT[] { input }, Marshal.SizeOf(typeof(INPUT)));
     }
 
+    // 兼容旧调用点（截图结果、滚动、cursor op 用）：失败时和以前一样返回 0。
+    // 需要「真的测到没有」的地方请用 Cursor(out x, out y)。
     public static int CursorX() { POINT p; GetCursorPos(out p); return p.x; }
     public static int CursorY() { POINT p; GetCursorPos(out p); return p.y; }
+
+    // 一次读全 (x,y) 并**返回是否成功**。分两次调用会把两次采样拼成一个不存在的点；
+    // 而 GetCursorPos 失败时 out 参数是 (0,0)，调用方若只看数字就会把失败当成
+    // 「光标在屏幕左上角」——0.30.46 之前就是这样。
+    public static bool Cursor(out int x, out int y) {
+        POINT p;
+        bool ok = GetCursorPos(out p);
+        x = p.x;
+        y = p.y;
+        return ok;
+    }
 
     public static long Foreground() { return GetForegroundWindow().ToInt64(); }
 
@@ -1501,8 +1514,7 @@ function Invoke-Screenshot($argsIn) {
     $bitmap.Save([string]$argsIn.outPath, [System.Drawing.Imaging.ImageFormat]::Png)
     $bitmap.Dispose()
 
-    $cursorX = [DshWin]::CursorX()
-    $cursorY = [DshWin]::CursorY()
+    $cursorPoint = Get-CursorPoint
     $foreground = [DshWin]::Foreground()
 
     $result = [ordered]@{
@@ -1516,7 +1528,7 @@ function Invoke-Screenshot($argsIn) {
         imageWidth = $imageWidth
         imageHeight = $imageHeight
         monitors = Get-Monitors
-        cursor = [ordered]@{ x = $cursorX; y = $cursorY }
+        cursor = $cursorPoint
         activeWindow = [ordered]@{
             handle = $foreground
             title = [DshWin]::WindowTitle($foreground)
@@ -1526,6 +1538,14 @@ function Invoke-Screenshot($argsIn) {
     }
     if ($null -ne $changeCrop) { $result.crop = $changeCrop }
     return $result
+}
+
+# 光标一次读全；取不到时返回 $null——调用方据此报「未知」，而不是当成 (0,0)。
+function Get-CursorPoint {
+    $cx = 0
+    $cy = 0
+    if (-not [DshWin]::Cursor([ref]$cx, [ref]$cy)) { return $null }
+    return [ordered]@{ x = [int]$cx; y = [int]$cy }
 }
 
 function Invoke-Click($argsIn) {
@@ -1545,11 +1565,36 @@ function Invoke-Click($argsIn) {
     Assert-RequestFresh '按下鼠标'
     [DshWin]::MoveAbs($x, $y) | Out-Null
     Start-Sleep -Milliseconds 25
+    # 按下前的最后一次测量（0.30.46）：它离 down 只有几微秒，比上层任何复核都贴近真相。
+    # 上层「悬停 → 核对 → 再按」之间隔着这次 MoveAbs + 25 ms，指针被抢走就白核了。
+    $before = Get-CursorPoint
     if ($button -eq 'move') {
         return [ordered]@{
             acted = 'move'; x = $x; y = $y
-            cursorX = [DshWin]::CursorX(); cursorY = [DshWin]::CursorY()
+            cursor = $before
             tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        }
+    }
+
+    # guardAt：指针没停在目标上就不按。
+    if ($null -ne $argsIn.guardAt) {
+        $gx = [int]$argsIn.guardAt.x
+        $gy = [int]$argsIn.guardAt.y
+        $tol = 2
+        if ($null -ne $argsIn.guardAt.tolerance) { $tol = [int]$argsIn.guardAt.tolerance }
+        if ($null -eq $before) {
+            return [ordered]@{
+                acted = 'none'; aborted = 'cursor-unknown'; x = $x; y = $y
+                tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+            }
+        }
+        if ([Math]::Abs($before.x - $gx) -gt $tol -or [Math]::Abs($before.y - $gy) -gt $tol) {
+            return [ordered]@{
+                acted = 'none'; aborted = 'cursor-moved'; x = $x; y = $y
+                cursor = $before
+                guardAt = [ordered]@{ x = $gx; y = $gy; tolerance = $tol }
+                tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+            }
         }
     }
 
@@ -1565,12 +1610,19 @@ function Invoke-Click($argsIn) {
         if ($i -lt ($clicks - 1)) { Start-Sleep -Milliseconds 70 }
     }
     # 光标实测位置：请求值不等于落点（被别的窗口拒绝、系统吸边、显示器边界）时，
-    # 只有这个数字能说明真相。
-    return [ordered]@{
+    # 只有这个数字能说明真相。取不到就不给字段——上层会报「未知」，不再拿请求点顶替。
+    $after = Get-CursorPoint
+    $result = [ordered]@{
         acted = 'click'; x = $x; y = $y; button = $button; clicks = $clicks
-        cursorX = [DshWin]::CursorX(); cursorY = [DshWin]::CursorY()
+        cursor = $after
+        cursorBeforeDown = $before
         tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
     }
+    if ($null -ne $after) {
+        $result.cursorX = $after.x
+        $result.cursorY = $after.y
+    }
+    return $result
 }
 
 function Invoke-Drag($argsIn) {
@@ -2991,7 +3043,7 @@ try {
 Write-Response ([ordered]@{
     ready = $true; platform = 'win32'; dpi = $dpiMode; pid = $PID
     version = $script:helperVersion
-    features = @('skipUnchanged', 'cropChanged', 'notAfter', 'waitResume')
+    features = @('skipUnchanged', 'cropChanged', 'notAfter', 'waitResume', 'guardAt', 'cursorBeforeDown')
 })
 
 # （0.30.22 起这里有过一次启动预热：对前台窗口中心 FromPoint 一次。实测无效——

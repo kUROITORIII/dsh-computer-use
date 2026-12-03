@@ -4321,16 +4321,28 @@ export function apply(ctx, config) {
         ancestors: true,
         ...panelArg,
       })
+      // host 在「按下前的最后一次核对待不上」时会拒绝按下（guardAt，0.30.46 起）。
+      if (first?.acted === 'none') {
+        const why = first.aborted === 'cursor-moved'
+          ? `指针没能停在目标上（实测 ${first.cursor?.x},${first.cursor?.y}，要求 ${first.guardAt?.x},${first.guardAt?.y}±${first.guardAt?.tolerance ?? 2}）`
+          : '读不到光标位置，无法确认指针停在目标上'
+        throw new Error(`没点：${why}——这一下没有按下。先截图看清现状再决定。`)
+      }
       // The cursor position is measured, not assumed: a window can refuse the
       // move, a monitor edge can clamp it, and then the click landed elsewhere.
       // 0.30.45：真的测不到光标时，日志里记 `landedMissing`，不再拿请求点冒充落点——
       // 冒充过的记录看起来像「坐标换算错了」，实际只是没测到。判断仍沿用请求点
       // （保守：当作落点正确、不触发重试），只有日志口径变了。
-      const landedMeasured = Number.isInteger(first?.cursorX) && Number.isInteger(first?.cursorY)
-      const landed = {
-        x: landedMeasured ? first.cursorX : mapped.screenX,
-        y: landedMeasured ? first.cursorY : mapped.screenY,
-      }
+      // 0.30.46：host 现在一次读全光标并明确回报成功与否（`cursor` 字段），或整块缺席。
+      // 缺席 = 没测到，不是「光标在 (0,0)」——不再拿请求点顶替。
+      const cursorAfter = first?.cursor !== undefined
+        ? first.cursor
+        : (Number.isInteger(first?.cursorX) && Number.isInteger(first?.cursorY)
+          ? { x: first.cursorX, y: first.cursorY }
+          : undefined)
+      const cursorBeforeDown = first?.cursorBeforeDown === undefined ? undefined : first.cursorBeforeDown
+      const landedMeasured = cursorAfter !== undefined
+      const landed = landedMeasured ? { x: cursorAfter.x, y: cursorAfter.y } : undefined
       // 命中必须在点击之后取：菜单、浮层、焦点都是这一下才出现的。
       // 但如果这一点上压着插件自己的浮层，host 已经把它临时穿透再点，并在穿透
       // 状态下读好了「下面是什么」（hitAfter）。等浮层还回来再 probe，只会读到
@@ -4347,7 +4359,10 @@ export function apply(ctx, config) {
       }
       const hitInteractive = CONTROL_HIT_TYPES.has(hit?.controlType ?? '')
         || IDEMPOTENT_HIT_TYPES.has(hit?.controlType ?? '')
-      const missed = expected !== undefined && !pointInRect(landed.x, landed.y, expected)
+      const missed = expected !== undefined && landed !== undefined && !pointInRect(landed.x, landed.y, expected)
+      if (landed === undefined) {
+        notes.push('⚠ 没测到按下后的光标位置，落点未知（不当作落到位，也不自动重试）。')
+      }
       if (missed) {
         notes.push(`⚠ 落点 (${landed.x}, ${landed.y}) 不在目标矩形 ${expected.x},${expected.y} ${expected.width}×${expected.height} 内。`)
       }
@@ -4376,6 +4391,7 @@ export function apply(ctx, config) {
         requested: { x: mapped.screenX, y: mapped.screenY },
         landed: landedMeasured ? landed : undefined,
         landedMissing: landedMeasured ? undefined : true,
+        cursorBeforeDown,
         hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
         miss: missed,
         snapped: snappedNote.length > 0 && !snapSuppressed,
@@ -4398,7 +4414,12 @@ export function apply(ctx, config) {
         finalHit = await probeHit(centre.x, centre.y, true)
         mapped = { ...mapped, screenX: centre.x, screenY: centre.y }
         // 第二次按下单独记一条，retryOf 指回第一次的 clickSeq。
-        const retryMeasured = Number.isInteger(retry?.cursorX) && Number.isInteger(retry?.cursorY)
+        const retryCursor = retry?.cursor !== undefined
+          ? retry.cursor
+          : (Number.isInteger(retry?.cursorX) && Number.isInteger(retry?.cursorY)
+            ? { x: retry.cursorX, y: retry.cursorY }
+            : undefined)
+        const retryMeasured = retryCursor !== undefined
         logClick({
           at: new Date().toISOString(),
           agent: exec.agent?.id ?? '',
@@ -4411,10 +4432,11 @@ export function apply(ctx, config) {
           aimed,
           expected,
           requested: { x: centre.x, y: centre.y },
-          landed: retryMeasured ? { x: retry.cursorX, y: retry.cursorY } : undefined,
+          landed: retryMeasured ? { x: retryCursor.x, y: retryCursor.y } : undefined,
           landedMissing: retryMeasured ? undefined : true,
+          cursorBeforeDown: retry?.cursorBeforeDown,
           hit: finalHit === undefined ? undefined : { type: finalHit.controlType, name: finalHit.name, window: finalHit.window },
-          miss: retryMeasured ? !pointInRect(retry.cursorX, retry.cursorY, expected) : undefined,
+          miss: retryMeasured ? !pointInRect(retryCursor.x, retryCursor.y, expected) : undefined,
           snapped: false,
           cold: treeLooksCold,
           aligned: lastAlignChanged,
@@ -4450,9 +4472,10 @@ export function apply(ctx, config) {
       if (targetTimer === null && typeof finalHit?.window === 'string' && finalHit.window.trim().length > 0) {
         presence.pill(finalHit.window.trim().slice(0, 60), settings.pillCorner, 4000)
       }
+      const landedText = landed === undefined ? '落点未知（没测到光标）' : `落点 (${landed.x}, ${landed.y})`
       return `${label} ${button} at ${where}.${snappedNote}`
         + `${notes.length > 0 ? `\n${notes.join('\n')}` : ''}`
-        + `\n落点 (${landed.x}, ${landed.y})；${hitLine(finalHit)}`
+        + `\n${landedText}；${hitLine(finalHit)}`
     },
   })))
 
