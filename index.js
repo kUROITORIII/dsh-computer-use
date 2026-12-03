@@ -3821,6 +3821,32 @@ export function apply(ctx, config) {
     } catch { /* diagnostics only */ }
   }
 
+  /**
+   * 这次按下时，插件手里那张图的身份和窗口几何。
+   *
+   * 0.30.45 起每次实际按下都单独记一条，所以每条记录都要能自己回答「比的是哪张图、
+   * 哪个窗口」——否则两张不同截图下的两次按下会被当成同一次去算偏差。
+   */
+  function captureForLog(exec) {
+    const capture = captures.get(exec.agent?.id ?? '')
+    if (capture === undefined) return {}
+    return {
+      captureId: typeof capture.captureId === 'string' ? capture.captureId : undefined,
+      shotRect: capture.capturedRect === undefined ? undefined : {
+        x: capture.capturedRect.x,
+        y: capture.capturedRect.y,
+        width: capture.capturedRect.width,
+        height: capture.capturedRect.height,
+      },
+      windowRect: {
+        x: capture.screenX,
+        y: capture.screenY,
+        width: capture.screenWidth,
+        height: capture.screenHeight,
+      },
+    }
+  }
+
   ctx.effect(() => ctx.tools.register({
     name: `${TOOL_PREFIX}zoom`,
     description: 'Crop one region at native resolution — cheaper and sharper than a second screenshot; the zoomed image becomes the coordinate space for the next click.',
@@ -4297,9 +4323,13 @@ export function apply(ctx, config) {
       })
       // The cursor position is measured, not assumed: a window can refuse the
       // move, a monitor edge can clamp it, and then the click landed elsewhere.
+      // 0.30.45：真的测不到光标时，日志里记 `landedMissing`，不再拿请求点冒充落点——
+      // 冒充过的记录看起来像「坐标换算错了」，实际只是没测到。判断仍沿用请求点
+      // （保守：当作落点正确、不触发重试），只有日志口径变了。
+      const landedMeasured = Number.isInteger(first?.cursorX) && Number.isInteger(first?.cursorY)
       const landed = {
-        x: Number.isInteger(first?.cursorX) ? first.cursorX : mapped.screenX,
-        y: Number.isInteger(first?.cursorY) ? first.cursorY : mapped.screenY,
+        x: landedMeasured ? first.cursorX : mapped.screenX,
+        y: landedMeasured ? first.cursorY : mapped.screenY,
       }
       // 命中必须在点击之后取：菜单、浮层、焦点都是这一下才出现的。
       // 但如果这一点上压着插件自己的浮层，host 已经把它临时穿透再点，并在穿透
@@ -4330,6 +4360,31 @@ export function apply(ctx, config) {
       } else if (typeof hit?.window === 'string' && hit.window.startsWith('DSH computer use')) {
         notes.push(`⚠ 这一点上压着插件自己的浮层「${hit.window}」——已临时让它穿透，但下面那块未必是你要的窗口。`)
       }
+      // 0.30.45：真正按下那一刻的日志——一次按下一条，所以这条写在重试之前。
+      // 以前只有一条记录、写在最后，重试会把 requested/hit 覆盖成第二次的值而
+      // landed 仍是第一次的，读起来像「请求点在这里、光标落在那儿」的换算错误。
+      const pressLog = captureForLog(exec)
+      const pressOneSeq = clickSeq += 1
+      logClick({
+        at: new Date().toISOString(),
+        agent: exec.agent?.id ?? '',
+        input,
+        attempt: 1,
+        ...pressLog,
+        aimed,
+        expected,
+        requested: { x: mapped.screenX, y: mapped.screenY },
+        landed: landedMeasured ? landed : undefined,
+        landedMissing: landedMeasured ? undefined : true,
+        hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
+        miss: missed,
+        snapped: snappedNote.length > 0 && !snapSuppressed,
+        cold: treeLooksCold,
+        aligned: lastAlignChanged,
+        ageMs: mapped.ageMs ?? 0,
+        tookMs: Number.isInteger(first?.tookMs) ? first.tookMs : undefined,
+        clickSeq: pressOneSeq,
+      })
       let retried = false
       let finalHit = hit
       if (missed && settings.retryOnMiss && button === 'left' && clicks === 1 && expected !== undefined
@@ -4342,6 +4397,31 @@ export function apply(ctx, config) {
         notes.push(`已按目标中心 (${centre.x}, ${centre.y}) 重试一次。`)
         finalHit = await probeHit(centre.x, centre.y, true)
         mapped = { ...mapped, screenX: centre.x, screenY: centre.y }
+        // 第二次按下单独记一条，retryOf 指回第一次的 clickSeq。
+        const retryMeasured = Number.isInteger(retry?.cursorX) && Number.isInteger(retry?.cursorY)
+        logClick({
+          at: new Date().toISOString(),
+          agent: exec.agent?.id ?? '',
+          input,
+          attempt: 2,
+          retryOf: pressOneSeq,
+          // 保留 `retried` 字段：旧统计脚本（clicklab-stats）按它数「重试次数」。
+          retried: true,
+          ...pressLog,
+          aimed,
+          expected,
+          requested: { x: centre.x, y: centre.y },
+          landed: retryMeasured ? { x: retry.cursorX, y: retry.cursorY } : undefined,
+          landedMissing: retryMeasured ? undefined : true,
+          hit: finalHit === undefined ? undefined : { type: finalHit.controlType, name: finalHit.name, window: finalHit.window },
+          miss: retryMeasured ? !pointInRect(retry.cursorX, retry.cursorY, expected) : undefined,
+          snapped: false,
+          cold: treeLooksCold,
+          aligned: lastAlignChanged,
+          ageMs: mapped.ageMs ?? 0,
+          tookMs: Number.isInteger(retry?.tookMs) ? retry.tookMs : undefined,
+          clickSeq: clickSeq += 1,
+        })
       }
       if (settings.verifyClick && expected !== undefined && before !== undefined) {
         // 画面被插件自己的浮层挡着时，前后两次采样读到的都是浮层，比较没有意义。
@@ -4363,26 +4443,8 @@ export function apply(ctx, config) {
         }
       }
       const label = clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
-      logClick({
-        at: new Date().toISOString(),
-        agent: exec.agent?.id ?? '',
-        input,
-        expected,
-        // `aimed` is what the caller asked for; `requested` is where the click
-        // actually headed after snapping. The pair is what makes "it clicked the
-        // neighbouring button" measurable instead of invisible.
-        aimed,
-        requested: { x: mapped.screenX, y: mapped.screenY },
-        landed,
-        hit: finalHit === undefined ? undefined : { type: finalHit.controlType, name: finalHit.name, window: finalHit.window },
-        snapped: snappedNote.length > 0 && !snapSuppressed,
-        retried,
-        aligned: lastAlignChanged,
-        clickSeq: clickSeq += 1,
-        cold: treeLooksCold,
-        ageMs: mapped.ageMs ?? 0,
-        tookMs: Number.isInteger(first?.tookMs) ? first.tookMs : undefined,
-      })
+      // 日志已经在上面的「一次按下一条」里写完了（0.30.45）。这里不再补写汇总记录：
+      // 汇总会把两次按下揉成一条，正是这次要修的东西。
       // 没有可跟踪的窗口时（纯坐标点击），临时报一下"刚才点的是哪个窗口"，
       // 否则用户只能看见边框一闪，不知道那是谁。几秒后 overlay 自己收掉。
       if (targetTimer === null && typeof finalHit?.window === 'string' && finalHit.window.trim().length > 0) {
