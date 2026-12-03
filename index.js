@@ -4331,12 +4331,17 @@ export function apply(ctx, config) {
       const before = settings.verifyClick && expected !== undefined
         ? await sampleSignature(mapped.screenX, mapped.screenY)
         : undefined
+      // 0.30.48：每次物理按下前都在宿主里再核一次指针（guardAt）。复核意见：
+      // 这跟悬停是两件事——悬停是「决定要不要点」，guardAt 是「已经决定点，按下那一刻还在不在」。
+      // 连点「下一步」不会误伤：只要每次实测都在请求点 ±2 px 内就照常按下。
+      const guardArg = { guardAt: { x: mapped.screenX, y: mapped.screenY, tolerance: 2 } }
       const first = await host.request('click', {
         x: mapped.screenX,
         y: mapped.screenY,
         button,
         clicks,
         ancestors: true,
+        ...guardArg,
         ...panelArg,
       })
       // host 在「按下前的最后一次核对待不上」时会拒绝按下（guardAt，0.30.46 起）。
@@ -4344,6 +4349,26 @@ export function apply(ctx, config) {
         const why = first.aborted === 'cursor-moved'
           ? `指针没能停在目标上（实测 ${first.cursor?.x},${first.cursor?.y}，要求 ${first.guardAt?.x},${first.guardAt?.y}±${first.guardAt?.tolerance ?? 2}）`
           : '读不到光标位置，无法确认指针停在目标上'
+        // 拒绝也要留一条：复核明确要求「已请求、实际按下 0 次」可查。
+        logClick({
+          at: new Date().toISOString(),
+          agent: exec.agent?.id ?? '',
+          input,
+          attempt: 1,
+          ...captureForLog(exec),
+          aimed,
+          expected,
+          requested: { x: mapped.screenX, y: mapped.screenY },
+          pressed: 0,
+          aborted: first.aborted ?? 'cursor-unknown',
+          cursor: first.cursor,
+          guardAt: first.guardAt,
+          snapped: snappedNote.length > 0 && !snapSuppressed,
+          cold: treeLooksCold,
+          aligned: lastAlignChanged,
+          ageMs: mapped.ageMs ?? 0,
+          clickSeq: clickSeq += 1,
+        })
         throw new Error(`没点：${why}——这一下没有按下。先截图看清现状再决定。`)
       }
       // The cursor position is measured, not assumed: a window can refuse the
@@ -4459,7 +4484,40 @@ export function apply(ctx, config) {
         // 只在这种情况重试：第一次确实落在目标外，且它打中的东西不是控件——
         // 也就是说这一下大概什么都没发生，再点一次不会重复执行动作。
         const centre = rectCentre(expected)
-        const retry = await host.request('click', { x: centre.x, y: centre.y, button, clicks: 1, ...panelArg })
+        const retry = await host.request('click', {
+          x: centre.x, y: centre.y, button, clicks: 1,
+          guardAt: { x: centre.x, y: centre.y, tolerance: 2 },
+          ...panelArg,
+        })
+        // 补点也可能被宿主拒绝（指针没停在目标上）。复核点名过这条：补点分支原来
+        // 不看 acted，会把它当成「重试成功」继续记 attempt:2。
+        if (retry?.acted === 'none') {
+          retried = false
+          const why = retry.aborted === 'cursor-moved'
+            ? `指针没停在 (${centre.x}, ${centre.y})（实测 ${retry.cursor?.x},${retry.cursor?.y}）`
+            : '读不到光标位置'
+          notes.push(`补点被拒：${why}——这一下没有按下。`)
+          logClick({
+            at: new Date().toISOString(),
+            agent: exec.agent?.id ?? '',
+            input,
+            attempt: 2,
+            retryOf: pressOneSeq,
+            retried: false,
+            aborted: retry.aborted ?? 'cursor-unknown',
+            pressed: 0,
+            ...pressLog,
+            aimed,
+            expected,
+            requested: { x: centre.x, y: centre.y },
+            miss: missed,
+            snapped: false,
+            cold: treeLooksCold,
+            aligned: lastAlignChanged,
+            ageMs: mapped.ageMs ?? 0,
+            clickSeq: clickSeq += 1,
+          })
+        } else {
         retried = true
         notes.push(`已按目标中心 (${centre.x}, ${centre.y}) 重试一次。`)
         finalHit = await probeHit(centre.x, centre.y, true)
@@ -4495,6 +4553,7 @@ export function apply(ctx, config) {
           tookMs: Number.isInteger(retry?.tookMs) ? retry.tookMs : undefined,
           clickSeq: clickSeq += 1,
         })
+        }
       }
       const label = clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
       // 日志已经在上面的「一次按下一条」里写完了（0.30.45）。这里不再补写汇总记录：
