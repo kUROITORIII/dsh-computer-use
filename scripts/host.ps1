@@ -1548,6 +1548,32 @@ function Get-CursorPoint {
     return [ordered]@{ x = [int]$cx; y = [int]$cy }
 }
 
+# 0.30.54：平滑移动。以前是一步跳过去（SetCursorPos），观感像「瞬移」；
+# 现在按 ease-out 分步走完，再用一次精确落点收尾。$ms<=0 时退回旧行为，
+# 这样 glideMs 可以随时关掉，且不影响 guardAt（它核的是走完之后的实测点）。
+function Move-GlideTo([int]$x, [int]$y, [int]$ms) {
+    if ($ms -le 0) {
+        [DshWin]::MoveAbs($x, $y) | Out-Null
+        return
+    }
+    $from = Get-CursorPoint
+    if ($null -eq $from) {
+        [DshWin]::MoveAbs($x, $y) | Out-Null
+        return
+    }
+    $steps = [Math]::Max(2, [int]($ms / 16))
+    $stepMs = [Math]::Max(1, [int]($ms / $steps))
+    for ($i = 1; $i -le $steps; $i++) {
+        $t = $i / $steps
+        $eased = 1 - [Math]::Pow(1 - $t, 3)
+        $cx = [int][Math]::Round($from.x + ($x - $from.x) * $eased)
+        $cy = [int][Math]::Round($from.y + ($y - $from.y) * $eased)
+        [DshWin]::MoveAbs($cx, $cy) | Out-Null
+        Start-Sleep -Milliseconds $stepMs
+    }
+    [DshWin]::MoveAbs($x, $y) | Out-Null
+}
+
 function Invoke-Click($argsIn) {
     $started = [DateTime]::UtcNow
     $x = [int]$argsIn.x
@@ -1563,7 +1589,9 @@ function Invoke-Click($argsIn) {
     if ($holdMs -lt 0) { $holdMs = 0 }
 
     Assert-RequestFresh '按下鼠标'
-    [DshWin]::MoveAbs($x, $y) | Out-Null
+    $glideMs = 0
+    if ($null -ne $argsIn.glideMs) { $glideMs = [int]$argsIn.glideMs }
+    Move-GlideTo $x $y $glideMs
     Start-Sleep -Milliseconds 25
     # 按下前的最后一次测量（0.30.46）：它离 down 只有几微秒，比上层任何复核都贴近真相。
     # 上层「悬停 → 核对 → 再按」之间隔着这次 MoveAbs + 25 ms，指针被抢走就白核了。

@@ -95,7 +95,7 @@ const KNOWN_SETTINGS = new Set([
   'dockWindow', 'windowMode', 'dockWidth', 'dockHeight', 'dockMargin', 'clickPreview', 'previewMs',
   'settleMs', 'dedupeShots', 'changeRect', 'stepPauseMs', 'sequenceMaxSteps', 'uiaMinControls',
   'coordinateTtlMs', 'hotkey', 'hotkeyMode', 'dockHotkey', 'hotkeyPrompt',
-  'clickSnap', 'snapRadius', 'verifyClick', 'retryOnMiss', 'hoverVerify',
+  'clickSnap', 'snapRadius', 'verifyClick', 'retryOnMiss', 'hoverVerify', 'glideMs',
   'shotDir', 'keepShots', 'previewCorner', 'previewFollow', 'pillCorner',
   'cardWidth', 'cardHeight', 'cardMargin', 'previewShotMs', 'zoomMaxSide', 'ocrMaxLines', 'ocrFallbackLines',
   'pauseHotkey', 'dockIdleMs',
@@ -311,6 +311,7 @@ export const Config = z.object({
   verifyClick: boolField(true, '点击后核对落点，并检查画面是否真的变了'),
   retryOnMiss: boolField(true, '落点没进目标控件时，按控件中心自动重试一次'),
   hoverVerify: boolField(true, '按名字点（target）之前先把指针移过去、再确认压着的仍是那个控件；对不上就不按'),
+  glideMs: numberField(180, '指针移动的动画时长（毫秒，0 = 一步跳到位）。观感更像人手，代价是每次移动多这么久'),
   zoomMaxSide: numberField(2000, '单次放大（zoom）的最长边'),
   uiaMinControls: numberField(3, '可操作控件少于这个数才退回 OCR/截图'),
   ocrFallbackLines: numberField(6, 'OCR 至少读出几行才代替截图'),
@@ -397,6 +398,8 @@ function resolveSettings(config) {
     // （实测 60–200 ms），换来的是「指针被拽到隔壁按钮」这类误点根本不按下去。
     // 命中看不清时放行并在结果里如实标（见 hoverVerifyTarget 的注释）。
     hoverVerify: raw.hoverVerify !== false,
+    // 0.30.54：平滑移动。0 = 旧的一步跳到位；默认 180 ms 走完，ease-out。
+    glideMs: Number.isInteger(raw.glideMs) ? Math.min(Math.max(raw.glideMs, 0), 600) : 180,
     // The longest side a zoom may ask for, so one call cannot ask for the desktop.
     zoomMaxSide: Number.isInteger(raw.zoomMaxSide) ? Math.min(Math.max(raw.zoomMaxSide, 40), 8_000) : 2_000,
     // OCR lines are listed at ~15 tokens each; a screenshot is ~1.8k. Past this
@@ -3679,7 +3682,7 @@ export function apply(ctx, config) {
     const startedAt = Date.now()
     const capture = captures.get(exec.agent?.id ?? '')
     const shotArea = (capture?.screenWidth ?? 0) * (capture?.screenHeight ?? 0)
-    await host.request('click', { x: point.x, y: point.y, button: 'move' })
+    await host.request('click', { x: point.x, y: point.y, button: 'move', glideMs: settings.glideMs })
     let hit = await probeHit(point.x, point.y, true)
     let rect = hitRect(hit)
     let verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName)
@@ -4698,7 +4701,7 @@ export function apply(ctx, config) {
         }
       }
       if (args.button === 'move') {
-        await host.request('click', { x: mapped.screenX, y: mapped.screenY, button: 'move' })
+        await host.request('click', { x: mapped.screenX, y: mapped.screenY, button: 'move', glideMs: settings.glideMs })
         // 只看不动也是「在这一点上要知道压着什么」的场合：给了这一行，
         // 模型才敢用 move 预演后再真点。
         const movedHit = await probeHit(mapped.screenX, mapped.screenY, true)
@@ -4720,6 +4723,7 @@ export function apply(ctx, config) {
         button,
         clicks,
         ancestors: true,
+        glideMs: settings.glideMs,
         ...guardArg,
         ...panelArg,
       })
@@ -4895,6 +4899,7 @@ export function apply(ctx, config) {
         const centre = rectCentre(expected)
         const retry = await host.request('click', {
           x: centre.x, y: centre.y, button, clicks: 1,
+          glideMs: settings.glideMs,
           guardAt: { x: centre.x, y: centre.y, tolerance: 2 },
           ...panelArg,
         })
