@@ -4897,9 +4897,17 @@ export function apply(ctx, config) {
       // landed 仍是第一次的，读起来像「请求点在这里、光标落在那儿」的换算错误。
       const pressLog = captureForLog(exec)
       const pressOneSeq = clickSeq += 1
+      // 第一下也用宿主回报的按下时刻，不然它的 at 是「整组处理完」的时间，
+      // 和第二下（按 atMs 反推）差出一整个连击的时长。
+      const firstPressAtMs = Array.isArray(first?.presses) && first.presses.length > 0
+        ? first.presses[0]?.atMs
+        : undefined
+      const firstPressAt = Number.isInteger(first?.tookMs) && Number.isInteger(firstPressAtMs)
+        ? new Date(Date.now() - (first.tookMs - firstPressAtMs)).toISOString()
+        : new Date().toISOString()
       // 复核要求：日志写失败要能看出来——「已按下但没有可引用的编号」和「没按下」是两件事。
       const firstLogged = logClick({
-        at: new Date().toISOString(),
+        at: firstPressAt,
         agent: exec.agent?.id ?? '',
         input,
         attempt: 1,
@@ -4934,6 +4942,44 @@ export function apply(ctx, config) {
       if (!firstLogged) {
         notes.push('⚠ 已经按下，但这条点击日志写入失败——这一下**没有可引用的编号**；'
           + '别因为查不到编号就再点一次，先截图确认结果。')
+      }
+      // 连击（clicks 2/3）：宿主把每一下的落点都带回来了，这里给每一下单独记一条，
+      // 每一条有自己的 clickSeq / pressId——复核要求的「逐下可引用」。
+      const groupPresses = Array.isArray(first?.presses) && first.presses.length > 1 ? first.presses : []
+      const groupSeqs = [{ seq: pressOneSeq, logged: firstLogged }]
+      for (let i = 1; i < groupPresses.length; i += 1) {
+        const press = groupPresses[i] ?? {}
+        const seq = clickSeq += 1
+        const pressLanded = press.cursor !== undefined ? { x: press.cursor.x, y: press.cursor.y } : undefined
+        const pressMissed = expected !== undefined && pressLanded !== undefined
+          && !pointInRect(pressLanded.x, pressLanded.y, expected)
+        const at = Number.isInteger(first?.tookMs) && Number.isInteger(press.atMs)
+          ? new Date(Date.now() - (first.tookMs - press.atMs)).toISOString()
+          : new Date().toISOString()
+        const logged = logClick({
+          at,
+          agent: exec.agent?.id ?? '',
+          input,
+          attempt: 1,
+          ...pressLog,
+          aimed,
+          expected,
+          requested: { x: mapped.screenX, y: mapped.screenY },
+          landed: pressLanded,
+          landedMissing: pressLanded === undefined ? true : undefined,
+          hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
+          miss: pressMissed,
+          groupOf: pressOneSeq,
+          pressIndex: i + 1,
+          clickSeq: seq,
+        })
+        groupSeqs.push({ seq, logged })
+        if (pressMissed) {
+          notes.push(`⚠ 连击第 ${i + 1} 下落点 (${pressLanded.x}, ${pressLanded.y}) 不在目标矩形里。`)
+        }
+        if (!logged) {
+          notes.push(`⚠ 连击第 ${i + 1} 下已经按下，但这条点击日志写入失败——这一下没有可引用的编号。`)
+        }
       }
       let retried = false
       /** 补点那一拍的编号与落盘结果，回执里要引用**实际分配**的号（复核点名：别按首击号 +1 推算）。 */
@@ -5034,7 +5080,9 @@ export function apply(ctx, config) {
       // 复核要的「回执里给一个能直接引用的按下 ID」：给**完整 pressId**（runId 是完整 UUID），
       // 模型不必记序号，抄这一行给 computer_result 就行；重载后同号也不会串到上一次。
       // 按尝试分别报：一条写失败不许把另一条已经落盘的编号连坐藏掉（复核第 6 轮）。
-      const receiptAttempts = [{ label: '按下', seq: pressOneSeq, logged: firstLogged }]
+      const receiptAttempts = groupSeqs.length > 1
+        ? groupSeqs.map((entry) => ({ label: '按下', seq: entry.seq, logged: entry.logged }))
+        : [{ label: '按下', seq: pressOneSeq, logged: firstLogged }]
       if (retried) receiptAttempts.push({ label: '补点', seq: retrySeq, logged: retryLogged })
       const seqText = pressReceiptText(exec.agent?.id ?? '', receiptAttempts)
       return `${label} ${button} at ${where}.${snappedNote}`

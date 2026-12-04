@@ -1636,10 +1636,17 @@ function Invoke-Click($argsIn) {
     if ($button -eq 'right') { $down = 0x0008; $up = 0x0010 }
     elseif ($button -eq 'middle') { $down = 0x0020; $up = 0x0040 }
 
+    # 连击的每一下都单独记：同一次请求里按下 2/3 下，上层要给每一下一个编号，
+    # 不然「第二下落在哪」在日志里根本不存在（复核点名的 A1）。atMs 是相对本次请求开始。
+    $presses = New-Object System.Collections.ArrayList
     for ($i = 0; $i -lt $clicks; $i++) {
         [DshWin]::Button($down)
         if ($holdMs -gt 0) { Start-Sleep -Milliseconds $holdMs } else { Start-Sleep -Milliseconds 20 }
         [DshWin]::Button($up)
+        $pressPoint = Get-CursorPoint
+        $entry = [ordered]@{ atMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds }
+        if ($null -ne $pressPoint) { $entry.cursor = $pressPoint }
+        [void]$presses.Add($entry)
         if ($i -lt ($clicks - 1)) { Start-Sleep -Milliseconds 70 }
     }
     # 光标实测位置：请求值不等于落点（被别的窗口拒绝、系统吸边、显示器边界）时，
@@ -1655,6 +1662,7 @@ function Invoke-Click($argsIn) {
         $result.cursorX = $after.x
         $result.cursorY = $after.y
     }
+    if ($presses.Count -gt 1) { $result.presses = $presses }
     return $result
 }
 
