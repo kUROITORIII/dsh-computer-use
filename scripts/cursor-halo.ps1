@@ -1,13 +1,19 @@
 # Cursor halo: a soft blue glow that follows the pointer while the agent works, and
-# a water-ripple pulse on every press. Started by index.js (setting cursorHalo).
+# a water ripple on every press. Started by index.js (setting cursorHalo).
 #
-# Three things matter here:
-#  * the glow is a per-pixel falloff, not stacked radial brushes - stacking leaves
-#    visible steps where the layers meet;
+# Design parameters come from Claude's offline preview (2026-12-04): one curve, one
+# hue, zero slope at the centre and at the rim, dithered tail; ripples that get
+# wider and fainter as they travel instead of staying equally strong.
+#
+#  * one radial falloff f = (1 - t*t)^3 over R = 72 logical px, no separate hot core:
+#    two curves with different widths read as "core + haze", which is what the user
+#    called "still looks layered";
 #  * the window is a per-pixel alpha layered window (UpdateLayeredWindow), so the blue
 #    blends with whatever is underneath instead of being keyed against a colour;
 #  * it only shows while the agent is acting: index.js stamps a file before each
-#    action and the glow fades out a couple of seconds after the last one.
+#    action, the glow holds 1.8 s, fades in 160 ms and out over 500 ms; a pointer that
+#    moves while nothing is happening means the person is using the mouse, so the glow
+#    gets out of the way in 200 ms.
 #
 # ASCII only on purpose: Windows PowerShell 5.1 reads a BOM-less .ps1 as ANSI.
 Add-Type -AssemblyName System.Windows.Forms
@@ -47,19 +53,24 @@ public static class DshHalo {
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
-    const int Canvas = 200;            // ripple reaches r=88, so 200x200 has room
-    const int Half = Canvas / 2;
+    const int BaseCanvas = 200;        // logical px; scaled by the monitor DPI
     const int UlwAlpha = 0x02;
-    const double RippleMs = 560.0;
-    const double RippleGap = 120.0;    // three rings, staggered
-    const double IdleMs = 2500.0;      // stay visible this long after the last action
+    const double RippleMs = 620.0;
+    const double RippleGap = 130.0;
+    const double IdleHoldMs = 1800.0;  // stay at full strength this long after the last action
+    const double FadeOutMs = 500.0;
+    const double FadeInMs = 160.0;
+    const double UserMovePx = 6.0;     // moving this much while idle means the person is steering
+    const double RadiusLogical = 72.0;
 
     static DshHaloForm form;
     static Timer timer;
-    static Bitmap canvas;
+    static Bitmap canvasBmp;
     static Graphics gfx;
-    static Bitmap glow;                // built once: smooth radial falloff
+    static Bitmap glow;                // built for the current DPI scale
     static ImageAttributes glowAttrs;
     static ColorMatrix glowMatrix;
     static string clickLog;
@@ -67,28 +78,33 @@ public static class DshHalo {
     static DateTime lastStamp = DateTime.MinValue;
     static DateTime lastActivity = DateTime.MinValue;
     static DateTime pulseAt = DateTime.Now;
+    static DateTime lastTick = DateTime.Now;
     static bool hasPulse = false;
     static double visible = 0.0;
     static bool blanked = false;
+    static int canvasSize = BaseCanvas;
+    static int half = BaseCanvas / 2;
+    static double dpiScale = 1.0;
+    static POINT lastCursor = new POINT();
+    static bool hasLastCursor = false;
 
     public static void Run(string logPath, string activityPath) {
         clickLog = logPath;
         activityFile = activityPath;
-        canvas = new Bitmap(Canvas, Canvas, PixelFormat.Format32bppArgb);
-        gfx = Graphics.FromImage(canvas);
-        gfx.SmoothingMode = SmoothingMode.AntiAlias;
-        BuildGlow();
-        glowAttrs = new ImageAttributes();
-        glowMatrix = new ColorMatrix();
+        // Per-monitor v2 before any window exists, otherwise Windows bitmap-stretches the
+        // window on a scaled display and the circle turns into a blurred oval.
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+        BuildGlow(1.0);
 
         form = new DshHaloForm();
         form.FormBorderStyle = FormBorderStyle.None;
         form.ShowInTaskbar = false;
         form.TopMost = true;
         form.StartPosition = FormStartPosition.Manual;
-        form.Size = new Size(Canvas, Canvas);
         form.BackColor = Color.Black;
+        form.Size = new Size(canvasSize, canvasSize);
 
+        lastTick = DateTime.Now;
         timer = new Timer();
         timer.Interval = 33;
         timer.Tick += OnTick;
@@ -97,28 +113,38 @@ public static class DshHalo {
         Application.Run(form);
     }
 
-    // One radial falloff written per pixel. A single (1-t)^2.2 curve plus a small
-    // gaussian core reads as a soft field with no edge and no banding.
-    static void BuildGlow() {
-        glow = new Bitmap(Canvas, Canvas, PixelFormat.Format32bppArgb);
-        BitmapData data = glow.LockBits(new Rectangle(0, 0, Canvas, Canvas), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+    // f = (1 - t*t)^3: value 1 and slope 0 at the centre, value 0 and slope 0 at the rim,
+    // so there is no bright core to read as a second layer. The 0-1 LSB hash noise keeps
+    // the faint tail from banding on dark backgrounds.
+    static void BuildGlow(double s) {
+        int size = (int)Math.Round(BaseCanvas * s);
+        if (size < 120) size = 120;
+        canvasSize = size;
+        half = size / 2;
+        dpiScale = s;
+        double R = RadiusLogical * s;
+        glow = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        BitmapData data = glow.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         int stride = data.Stride;
-        byte[] buf = new byte[stride * Canvas];
-        const double Radius = 86.0;
-        for (int y = 0; y < Canvas; y++) {
-            for (int x = 0; x < Canvas; x++) {
-                double dx = x - Half;
-                double dy = y - Half;
+        byte[] buf = new byte[stride * size];
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                double dx = x - half;
+                double dy = y - half;
                 double d = Math.Sqrt(dx * dx + dy * dy);
-                double t = d / Radius;
+                double t = d / R;
                 if (t >= 1.0) continue;
-                double fall = Math.Pow(1.0 - t, 2.2);
-                double hot = Math.Exp(-(d * d) / (2.0 * 15.0 * 15.0));
-                double a = Math.Min(1.0, 0.62 * fall + 0.38 * hot);
-                int alpha = (int)(255.0 * a * 0.80);
-                int r = (int)(16.0 + (120.0 - 16.0) * hot);
-                int g = (int)(58.0 + (182.0 - 58.0) * hot);
-                int b = (int)(196.0 + (255.0 - 196.0) * hot);
+                double f = Math.Pow(1.0 - t * t, 3.0);
+                double a = 0.62 * f;
+                uint h = (uint)(x * 73856093) ^ (uint)(y * 19349663);
+                h ^= h >> 13; h *= 0x5bd1e995; h ^= h >> 15;
+                double noise = (h & 0xFFFF) / 65536.0;
+                int alpha = (int)Math.Floor(255.0 * a + noise);
+                if (alpha < 0) alpha = 0;
+                if (alpha > 255) alpha = 255;
+                int r = (int)(22.0 + (44.0 - 22.0) * f);
+                int g = (int)(72.0 + (112.0 - 72.0) * f);
+                int b = (int)(222.0 + (255.0 - 222.0) * f);
                 int i = y * stride + x * 4;
                 buf[i + 0] = (byte)b;
                 buf[i + 1] = (byte)g;
@@ -128,68 +154,119 @@ public static class DshHalo {
         }
         Marshal.Copy(buf, 0, data.Scan0, buf.Length);
         glow.UnlockBits(data);
+
+        canvasBmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        gfx = Graphics.FromImage(canvasBmp);
+        gfx.SmoothingMode = SmoothingMode.AntiAlias;
+        if (glowAttrs == null) {
+            glowAttrs = new ImageAttributes();
+            glowMatrix = new ColorMatrix();
+        }
+        if (form != null) form.Size = new Size(size, size);
     }
 
     static void OnTick(object sender, EventArgs e) {
+        DateTime now = DateTime.Now;
+        double dt = (now - lastTick).TotalMilliseconds;
+        if (dt < 0 || dt > 200) dt = 33;
+        lastTick = now;
+
         POINT p;
         if (!GetCursorPos(out p)) return;
+
+        // The window follows the pointer, so it lives on the pointer's monitor; its DPI is
+        // the scale the glow should be drawn at.
+        if (form != null && form.Handle != IntPtr.Zero) {
+            uint dpi = 0;
+            try { dpi = GetDpiForWindow(form.Handle); } catch { }
+            if (dpi > 0) {
+                double s = dpi / 96.0;
+                if (Math.Abs(s - dpiScale) > 0.02) BuildGlow(s);
+            }
+        }
 
         bool pulsed = false;
         if (File.Exists(clickLog)) {
             DateTime stamp = File.GetLastWriteTime(clickLog);
             if (stamp > lastStamp) {
                 lastStamp = stamp;
-                pulseAt = DateTime.Now;
+                pulseAt = now;
                 hasPulse = true;
                 pulsed = true;
             }
         }
 
-        bool active = false;
         if (File.Exists(activityFile)) {
             DateTime a = File.GetLastWriteTime(activityFile);
             if (a > lastActivity) lastActivity = a;
-            active = (DateTime.Now - lastActivity).TotalMilliseconds < IdleMs;
         }
+        double idle = (now - lastActivity).TotalMilliseconds;
+
+        double moved = 0;
+        if (hasLastCursor) {
+            double mx = p.x - lastCursor.x;
+            double my = p.y - lastCursor.y;
+            moved = Math.Sqrt(mx * mx + my * my);
+        }
+        lastCursor = p;
+        hasLastCursor = true;
 
         if (pulsed) visible = 1.0;
-        else visible += ((active ? 1.0 : 0.0) - visible) * (active ? 0.35 : 0.10);
+        else if (idle <= IdleHoldMs) visible = Math.Min(1.0, visible + dt / FadeInMs);
+        else {
+            double t = Math.Min(1.0, (idle - IdleHoldMs) / FadeOutMs);
+            double s = t * t * (3.0 - 2.0 * t);
+            visible = Math.Min(visible, 1.0 - s);
+        }
+        // Nothing has happened for a moment and the pointer is moving: that is the person
+        // steering, not the agent. Get out of the way quickly.
+        if (idle > 300.0 && moved > UserMovePx * dpiScale) visible = Math.Max(0.0, visible - dt / 200.0);
         if (visible < 0.004) visible = 0.0;
-        if (visible > 1.0) visible = 1.0;
 
-        double age = hasPulse ? (DateTime.Now - pulseAt).TotalMilliseconds : 99999.0;
+        double age = hasPulse ? (now - pulseAt).TotalMilliseconds : 99999.0;
         bool rippleAlive = hasPulse && age <= RippleMs;
         if (visible == 0.0 && !rippleAlive && blanked) return;
 
         Render(age, rippleAlive);
-        Apply(p.x - Half, p.y - Half);
+        Apply(p.x - half, p.y - half);
         blanked = visible == 0.0 && !rippleAlive;
     }
 
     static void Render(double age, bool rippleAlive) {
         gfx.Clear(Color.Transparent);
 
+        bool boosting = hasPulse && age < 180.0;
+        double boost = boosting ? 1.0 + 0.30 * Math.Pow(1.0 - age / 180.0, 2.0) : 1.0;
+
         if (visible > 0.0) {
             glowMatrix.Matrix00 = 1f;
             glowMatrix.Matrix11 = 1f;
             glowMatrix.Matrix22 = 1f;
-            glowMatrix.Matrix33 = (float)visible;
+            glowMatrix.Matrix33 = (float)(visible * boost);
             glowMatrix.Matrix44 = 1f;
             glowAttrs.SetColorMatrix(glowMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-            gfx.DrawImage(glow, new Rectangle(0, 0, Canvas, Canvas), 0, 0, Canvas, Canvas, GraphicsUnit.Pixel, glowAttrs);
+            gfx.DrawImage(glow, new Rectangle(0, 0, canvasSize, canvasSize), 0, 0, canvasSize, canvasSize, GraphicsUnit.Pixel, glowAttrs);
         }
 
         if (!rippleAlive) return;
+        double[] amp = { 1.0, 0.60, 0.35 };
+        int baseAlpha = (int)(Math.Min(1.0, visible) * 255.0);
         for (int i = 0; i < 3; i++) {
             double a = age - i * RippleGap;
             if (a < 0 || a > RippleMs) continue;
             double t = a / RippleMs;
-            float r = (float)(14.0 + t * 74.0);
-            int alpha = (int)(170.0 * (1.0 - t) * (1.0 - t) * visible);
-            if (alpha <= 0) continue;
-            float width = (float)(3.2 - 2.0 * t);
-            using (Pen pen = new Pen(Color.FromArgb(alpha, 82, 152, 252), width)) {
-                gfx.DrawEllipse(pen, Half - r, Half - r, 2 * r, 2 * r);
+            double e = 1.0 - Math.Pow(1.0 - t, 3.0);
+            float r = (float)((10.0 + 74.0 * e) * dpiScale);
+            float w = (float)((2.4 + 3.0 * t) * dpiScale);
+            double al = 0.72 * amp[i] * Math.Pow(1.0 - t, 1.6) * visible;
+            int core = (int)(255.0 * al);
+            if (core <= 0) continue;
+            int soft = (int)(core * 0.35);
+            using (Pen pen = new Pen(Color.FromArgb(soft, 70, 138, 255), w * 2.2f)) {
+                gfx.DrawEllipse(pen, half - r, half - r, 2 * r, 2 * r);
+            }
+            using (Pen pen = new Pen(Color.FromArgb(core, 70, 138, 255), w)) {
+                gfx.DrawEllipse(pen, half - r, half - r, 2 * r, 2 * r);
             }
         }
     }
@@ -197,12 +274,12 @@ public static class DshHalo {
     static void Apply(int x, int y) {
         IntPtr screenDc = GetDC(IntPtr.Zero);
         IntPtr memDc = CreateCompatibleDC(screenDc);
-        IntPtr hBitmap = canvas.GetHbitmap(Color.FromArgb(0));
+        IntPtr hBitmap = canvasBmp.GetHbitmap(Color.FromArgb(0));
         IntPtr old = SelectObject(memDc, hBitmap);
         POINT src = new POINT();
         SIZE size = new SIZE();
-        size.cx = Canvas;
-        size.cy = Canvas;
+        size.cx = canvasSize;
+        size.cy = canvasSize;
         POINT dst = new POINT();
         dst.x = x;
         dst.y = y;
