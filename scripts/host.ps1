@@ -1644,17 +1644,22 @@ function Invoke-Click($argsIn) {
     $abortedAtPress = -1
     $abortCursor = $null
     for ($i = 0; $i -lt $clicks; $i++) {
+        $beforePress = $null
         if ($null -ne $argsIn.guardAt) {
+            # 一次采样同时用于核对和回报：核对通过后再读一次，读到的是核对之后才发生的位置，
+            # 那一下可能已经偏离，回报里却看不出来。
             $gp = Get-CursorPoint
             $ok = $null -ne $gp
             if ($ok) { $ok = ([Math]::Abs($gp.x - $gx) -le $tol) -and ([Math]::Abs($gp.y - $gy) -le $tol) }
             if (-not $ok) { $abortedAtPress = $i; $abortCursor = $gp; break }
+            $beforePress = $gp
+        } else {
+            $beforePress = Get-CursorPoint
         }
         $entry = [ordered]@{
             atMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
             atUtc = [DateTime]::UtcNow.ToString('o')
         }
-        $beforePress = Get-CursorPoint
         if ($null -ne $beforePress) { $entry.cursorBeforeDown = $beforePress }
         [DshWin]::Button($down)
         if ($holdMs -gt 0) { Start-Sleep -Milliseconds $holdMs } else { Start-Sleep -Milliseconds 20 }

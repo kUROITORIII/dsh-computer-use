@@ -4817,13 +4817,21 @@ export function apply(ctx, config) {
         : (Number.isInteger(first?.cursorX) && Number.isInteger(first?.cursorY)
           ? { x: first.cursorX, y: first.cursorY }
           : undefined)
-      const cursorBeforeDown = first?.cursorBeforeDown === undefined ? undefined : first.cursorBeforeDown
+      const firstPressRecord = Array.isArray(first?.presses) && first.presses.length > 0
+        ? first.presses[0]
+        : undefined
+      // 第一下的「按下前指针」和「按下时刻」都读宿主逐下记的那一条。旧写法是复制整组的第一条
+      // 并拿 tookMs 反推，和实测差一个连击的时长；中途被停时整组的 cursor 是拒绝那一下的读数。
+      const cursorBeforeDown = firstPressRecord?.cursorBeforeDown !== undefined
+        ? firstPressRecord.cursorBeforeDown
+        : (first?.cursorBeforeDown === undefined ? undefined : first.cursorBeforeDown)
       // 第一下的落点取「第一下按下之后」的实测位置（presses[0].cursor）——整组结束时的
       // cursor 是三下都按完才测的，拿它当第一下的落点会把后面几下的位移算到第一下头上。
-      const firstPressCursor = Array.isArray(first?.presses) && first.presses.length > 0
-        ? first.presses[0]?.cursor
-        : undefined
-      const landedCursor = firstPressCursor !== undefined ? firstPressCursor : cursorAfter
+      const firstPressCursor = firstPressRecord?.cursor
+      const abortedMidGroup = first?.aborted === 'cursor-moved'
+      const landedCursor = firstPressCursor !== undefined
+        ? firstPressCursor
+        : (abortedMidGroup ? undefined : cursorAfter)
       const landedMeasured = landedCursor !== undefined
       const landed = landedMeasured ? { x: landedCursor.x, y: landedCursor.y } : undefined
       // 命中必须在点击之后取：菜单、浮层、焦点都是这一下才出现的。
@@ -4908,12 +4916,11 @@ export function apply(ctx, config) {
       const pressOneSeq = clickSeq += 1
       // 第一下也用宿主回报的按下时刻，不然它的 at 是「整组处理完」的时间，
       // 和第二下（按 atMs 反推）差出一整个连击的时长。
-      const firstPressAtMs = Array.isArray(first?.presses) && first.presses.length > 0
-        ? first.presses[0]?.atMs
-        : undefined
-      const firstPressAt = Number.isInteger(first?.tookMs) && Number.isInteger(firstPressAtMs)
-        ? new Date(Date.now() - (first.tookMs - firstPressAtMs)).toISOString()
-        : new Date().toISOString()
+      const firstPressAt = typeof firstPressRecord?.atUtc === 'string'
+        ? firstPressRecord.atUtc
+        : (Number.isInteger(first?.tookMs) && Number.isInteger(firstPressRecord?.atMs)
+          ? new Date(Date.now() - (first.tookMs - firstPressRecord.atMs)).toISOString()
+          : new Date().toISOString())
       // 复核要求：日志写失败要能看出来——「已按下但没有可引用的编号」和「没按下」是两件事。
       const firstLogged = logClick({
         at: firstPressAt,
@@ -4954,7 +4961,7 @@ export function apply(ctx, config) {
       }
       // 连击（clicks 2/3）：宿主把每一下的落点都带回来了，这里给每一下单独记一条，
       // 每一条有自己的 clickSeq / pressId——复核要求的「逐下可引用」。
-      const groupPresses = Array.isArray(first?.presses) && first.presses.length > 1 ? first.presses : []
+      const groupPresses = Array.isArray(first?.presses) ? first.presses : []
       const groupSeqs = [{ seq: pressOneSeq, logged: firstLogged }]
       for (let i = 1; i < groupPresses.length; i += 1) {
         const press = groupPresses[i] ?? {}
@@ -4962,9 +4969,11 @@ export function apply(ctx, config) {
         const pressLanded = press.cursor !== undefined ? { x: press.cursor.x, y: press.cursor.y } : undefined
         const pressMissed = expected !== undefined && pressLanded !== undefined
           && !pointInRect(pressLanded.x, pressLanded.y, expected)
-        const at = Number.isInteger(first?.tookMs) && Number.isInteger(press.atMs)
-          ? new Date(Date.now() - (first.tookMs - press.atMs)).toISOString()
-          : new Date().toISOString()
+        const at = typeof press.atUtc === 'string'
+          ? press.atUtc
+          : (Number.isInteger(first?.tookMs) && Number.isInteger(press.atMs)
+            ? new Date(Date.now() - (first.tookMs - press.atMs)).toISOString()
+            : new Date().toISOString())
         const logged = logClick({
           at,
           agent: exec.agent?.id ?? '',
@@ -4976,10 +4985,11 @@ export function apply(ctx, config) {
           requested: { x: mapped.screenX, y: mapped.screenY },
           landed: pressLanded,
           landedMissing: pressLanded === undefined ? true : undefined,
-          // 第 i 下的「按下前指针」就是上一下按下后的实测位置：两下之间没有再移动指针。
-          cursorBeforeDown: i === 1
-            ? cursorBeforeDown
-            : (groupPresses[i - 1]?.cursor ?? undefined),
+          // 第 i 下的「按下前指针」同样读宿主逐下记的值；旧 host 没有这个字段时退到
+          // 「上一下按下后的实测位置」（两下之间没有再移动指针）。
+          cursorBeforeDown: press.cursorBeforeDown !== undefined
+            ? press.cursorBeforeDown
+            : (i === 1 ? cursorBeforeDown : (groupPresses[i - 1]?.cursor ?? undefined)),
           hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
           miss: pressMissed,
           // 整组同一次调用：tookMs 记整次调用的耗时；这一下按下的相对时刻放 pressAtMs。

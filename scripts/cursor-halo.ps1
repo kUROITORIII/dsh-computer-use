@@ -305,8 +305,10 @@ public static class DshHalo {
         if (length < logReadPos) logReadPos = 0;          // truncated or replaced
         if (length == logReadPos) return false;
         // Fell far behind (a stall): replaying the backlog would ripple for old presses,
-        // so keep only the newest few KB.
-        if (length - logReadPos > 65536L) logReadPos = length - 4096L;
+        // so keep only the newest few KB, and start after the next LF so a line or a UTF-8
+        // character is never entered in the middle (LF is ASCII, it cannot occur inside one).
+        bool midLine = false;
+        if (length - logReadPos > 65536L) { logReadPos = length - 4096L; midLine = true; }
         try {
             using (FileStream fs = new FileStream(clickLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                 fs.Seek(logReadPos, SeekOrigin.Begin);
@@ -315,7 +317,16 @@ public static class DshHalo {
                 byte[] buffer = new byte[take];
                 int read = fs.Read(buffer, 0, take);
                 if (read <= 0) return false;
-                string text = Encoding.UTF8.GetString(buffer, 0, read);
+                int start = 0;
+                if (midLine) {
+                    int lf = Array.IndexOf(buffer, (byte)10, 0, read);
+                    if (lf < 0) { logReadPos += read; return false; }
+                    start = lf + 1;
+                    logReadPos += start;
+                }
+                int count = read - start;
+                if (count <= 0) return false;
+                string text = Encoding.UTF8.GetString(buffer, start, count);
                 int cut = text.LastIndexOf('\n');
                 if (cut < 0) return false;                 // no whole line yet
                 string whole = text.Substring(0, cut + 1);
