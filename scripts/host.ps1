@@ -1566,15 +1566,23 @@ function Move-GlideTo([int]$x, [int]$y, [int]$ms) {
         [DshWin]::MoveAbs($x, $y) | Out-Null
         return
     }
-    $steps = [Math]::Max(2, [int]($ms / 16))
-    $stepMs = [Math]::Max(1, [int]($ms / $steps))
-    for ($i = 1; $i -le $steps; $i++) {
-        $t = $i / $steps
+    # 按墙钟计时推进：Start-Sleep 的粒度约 15.6 ms，固定步长睡会把 180 ms 拖成约 330 ms（实测）。
+    # 每帧按已过去的比例取位置，剩余时间平均分给剩余帧；某一次睡过头，下一帧自然变短。
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $frames = [Math]::Max(2, [int]($ms / 16))
+    $guard = 0
+    while ($true) {
+        $t = [Math]::Min(1.0, $watch.Elapsed.TotalMilliseconds / $ms)
         $eased = 1 - [Math]::Pow(1 - $t, 3)
         $cx = [int][Math]::Round($from.x + ($x - $from.x) * $eased)
         $cy = [int][Math]::Round($from.y + ($y - $from.y) * $eased)
         [DshWin]::MoveAbs($cx, $cy) | Out-Null
-        Start-Sleep -Milliseconds $stepMs
+        if ($t -ge 1) { break }
+        $remain = $ms - $watch.Elapsed.TotalMilliseconds
+        if ($remain -le 0) { break }
+        if (($guard += 1) -gt (4 * $frames + 8)) { break }
+        $left = [Math]::Max(1, $frames - [int]($t * $frames))
+        Start-Sleep -Milliseconds ([Math]::Max(1, [int]($remain / $left)))
     }
     [DshWin]::MoveAbs($x, $y) | Out-Null
 }
