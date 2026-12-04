@@ -582,8 +582,30 @@ export function apply(ctx, config) {
   let tempDirectory
 
   /** The desktop card: screen-edge glow, action feed, permission asks, replies. */
-  const presence = new Presence({
-    scriptPath: fileURLToPath(new URL('./scripts/overlay.ps1', import.meta.url)),
+  /**
+   * 指针外面的蓝色光晕（0.30.54，纯观感）。
+   *
+   * 单独一个进程画：一个点击穿透的透明小窗跟着指针走，按下时脉冲一圈。
+   * 它**不碰**系统光标（不改样式、不隐藏），也不参与任何判定——挂了最多是少一圈光。
+   * `cleanMode` 下画出来的东西一概不要，所以那时不起。
+   */
+  let haloProcess
+  if (settings.cleanMode !== true) {
+    try {
+      haloProcess = spawn(
+        process.env.ComSpec ?? 'cmd.exe',
+        ['/c', 'powershell.exe', '-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass',
+          '-WindowStyle', 'Hidden', '-File',
+          fileURLToPath(new URL('./scripts/cursor-halo.ps1', import.meta.url))],
+        { windowsHide: true, stdio: 'ignore' },
+      )
+      haloProcess.unref?.()
+    } catch {
+      haloProcess = undefined
+    }
+  }
+
+  const presence = new Presence({    scriptPath: fileURLToPath(new URL('./scripts/overlay.ps1', import.meta.url)),
     cardWidth: settings.cardWidth,
     cardHeight: settings.cardHeight,
     cardMargin: settings.cardMargin,
@@ -1411,6 +1433,10 @@ export function apply(ctx, config) {
         if (closed) return
         closed = true
         presence.dispose()
+        if (haloProcess !== undefined) {
+          try { haloProcess.kill() } catch { /* 它自己也会退 */ }
+          haloProcess = undefined
+        }
         host.dispose()
       }
       void undockSelf().catch(() => { }).finally(finish)
