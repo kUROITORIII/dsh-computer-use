@@ -77,7 +77,7 @@ public static class DshHalo {
     static ColorMatrix glowMatrix;
     static string clickLog;
     static string activityFile;
-    static DateTime lastStamp = DateTime.MinValue;
+    static long logReadPos = 0;        // bytes of the click log already scanned
     static DateTime lastActivity = DateTime.MinValue;
     static DateTime pulseAt = DateTime.Now;
     static DateTime lastTick = DateTime.Now;
@@ -93,6 +93,9 @@ public static class DshHalo {
     public static void Run(string logPath, string activityPath) {
         clickLog = logPath;
         activityFile = activityPath;
+        // Skip what is already in the log: the plugin reloads often, and a press from the
+        // previous session must not ripple when this process starts.
+        try { logReadPos = new FileInfo(clickLog).Length; } catch { logReadPos = 0; }
         // Per-monitor v2 before any window exists, otherwise Windows bitmap-stretches the
         // window on a scaled display and the circle turns into a blurred oval.
         // powershell.exe has already fixed the *process* awareness by the time this runs,
@@ -197,18 +200,13 @@ public static class DshHalo {
         }
 
         bool pulsed = false;
-        if (File.Exists(clickLog)) {
-            DateTime stamp = File.GetLastWriteTime(clickLog);
-            if (stamp > lastStamp) {
-                lastStamp = stamp;
-                // The log also carries result records and refusals (pressed:0); those are
-                // not a press and must not make the ring ripple.
-                if (IsPressRecord(LastLogLine())) {
-                    pulseAt = now;
-                    hasPulse = true;
-                    pulsed = true;
-                }
-            }
+        // The log also carries result records and refusals (pressed:0); only a press line
+        // should ripple. LogPulse() consumes whole lines and returns whether any of the
+        // new ones was a press, so two presses inside one 33 ms tick still pulse.
+        if (LogPulse()) {
+            pulseAt = now;
+            hasPulse = true;
+            pulsed = true;
         }
 
         if (File.Exists(activityFile)) {
@@ -297,21 +295,37 @@ public static class DshHalo {
         return line.IndexOf("pressId", StringComparison.Ordinal) >= 0;
     }
 
-    // Only the tail matters; the log grows with every press and every observation.
-    static string LastLogLine() {
+    // Advances through whatever the log gained since the last tick and answers whether any
+    // of the new records is a press. Records end with a newline, so only whole lines are
+    // consumed: a half-written append is left for the next tick instead of being matched
+    // against a truncated line. Two presses inside the same 33 ms tick are both seen.
+    static bool LogPulse() {
+        long length;
+        try { length = new FileInfo(clickLog).Length; } catch { return false; }
+        if (length < logReadPos) logReadPos = 0;          // truncated or replaced
+        if (length == logReadPos) return false;
+        // Fell far behind (a stall): replaying the backlog would ripple for old presses,
+        // so keep only the newest few KB.
+        if (length - logReadPos > 65536L) logReadPos = length - 4096L;
         try {
             using (FileStream fs = new FileStream(clickLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
-                long length = fs.Length;
-                int take = (int)Math.Min(4096, length);
-                if (take <= 0) return null;
-                fs.Seek(-take, SeekOrigin.End);
+                fs.Seek(logReadPos, SeekOrigin.Begin);
+                int take = (int)Math.Min(65536L, fs.Length - logReadPos);
+                if (take <= 0) return false;
                 byte[] buffer = new byte[take];
                 int read = fs.Read(buffer, 0, take);
+                if (read <= 0) return false;
                 string text = Encoding.UTF8.GetString(buffer, 0, read);
                 int cut = text.LastIndexOf('\n');
-                return cut >= 0 ? text.Substring(cut + 1) : text;
+                if (cut < 0) return false;                 // no whole line yet
+                string whole = text.Substring(0, cut + 1);
+                logReadPos += Encoding.UTF8.GetByteCount(whole);
+                foreach (string line in whole.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
+                    if (IsPressRecord(line.TrimEnd('\r'))) return true;
+                }
+                return false;
             }
-        } catch { return null; }
+        } catch { return false; }
     }
 
     static void Apply(int x, int y) {

@@ -4818,8 +4818,14 @@ export function apply(ctx, config) {
           ? { x: first.cursorX, y: first.cursorY }
           : undefined)
       const cursorBeforeDown = first?.cursorBeforeDown === undefined ? undefined : first.cursorBeforeDown
-      const landedMeasured = cursorAfter !== undefined
-      const landed = landedMeasured ? { x: cursorAfter.x, y: cursorAfter.y } : undefined
+      // 第一下的落点取「第一下按下之后」的实测位置（presses[0].cursor）——整组结束时的
+      // cursor 是三下都按完才测的，拿它当第一下的落点会把后面几下的位移算到第一下头上。
+      const firstPressCursor = Array.isArray(first?.presses) && first.presses.length > 0
+        ? first.presses[0]?.cursor
+        : undefined
+      const landedCursor = firstPressCursor !== undefined ? firstPressCursor : cursorAfter
+      const landedMeasured = landedCursor !== undefined
+      const landed = landedMeasured ? { x: landedCursor.x, y: landedCursor.y } : undefined
       // 命中必须在点击之后取：菜单、浮层、焦点都是这一下才出现的。
       // 但如果这一点上压着插件自己的浮层，host 已经把它临时穿透再点，并在穿透
       // 状态下读好了「下面是什么」（hitAfter）。等浮层还回来再 probe，只会读到
@@ -4991,6 +4997,32 @@ export function apply(ctx, config) {
           notes.push(`⚠ 连击第 ${i + 1} 下已经按下，但这条点击日志写入失败——这一下没有可引用的编号。`)
         }
       }
+      // 连击中途被宿主停下（每一下按下前都核了指针）：前面几下照实记，
+      // 被拒的那一下记 pressed:0；不重放整组。
+      const partialAbort = first?.aborted === 'cursor-moved' && groupPresses.length > 0
+        && Number.isInteger(first?.abortedAtPress)
+      if (partialAbort) {
+        const seq = clickSeq += 1
+        logClick({
+          at: new Date().toISOString(),
+          agent: exec.agent?.id ?? '',
+          input,
+          attempt: 1,
+          ...pressLog,
+          aimed,
+          expected,
+          requested: { x: mapped.screenX, y: mapped.screenY },
+          pressed: 0,
+          aborted: 'cursor-moved',
+          abortedAtPress: first.abortedAtPress,
+          cursor: first.cursor,
+          guardAt: first.guardAt,
+          clickSeq: seq,
+        })
+        notes.push(`⚠ 连击在第 ${first.abortedAtPress + 1} 下之前被停下：指针没停在目标上`
+          + `（实测 ${first.cursor?.x ?? '?'},${first.cursor?.y ?? '?'}）——`
+          + `前面 ${groupPresses.length} 下已经按下，这一下没有按；不会自动重放整组。`)
+      }
       let retried = false
       /** 补点那一拍的编号与落盘结果，回执里要引用**实际分配**的号（复核点名：别按首击号 +1 推算）。 */
       let retrySeq
@@ -5078,7 +5110,9 @@ export function apply(ctx, config) {
         }
         }
       }
-      const label = clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
+      const label = partialAbort
+        ? `Clicked (stopped after ${groupPresses.length} of ${clicks} presses)`
+        : clicks === 1 ? 'Clicked' : `${clicks === 2 ? 'Double' : 'Triple'}-clicked`
       // 日志已经在上面的「一次按下一条」里写完了（0.30.45）。这里不再补写汇总记录：
       // 汇总会把两次按下揉成一条，正是这次要修的东西。
       // 没有可跟踪的窗口时（纯坐标点击），临时报一下"刚才点的是哪个窗口"，

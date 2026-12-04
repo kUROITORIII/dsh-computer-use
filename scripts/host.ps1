@@ -1637,17 +1637,46 @@ function Invoke-Click($argsIn) {
     elseif ($button -eq 'middle') { $down = 0x0020; $up = 0x0040 }
 
     # 连击的每一下都单独记：同一次请求里按下 2/3 下，上层要给每一下一个编号，
-    # 不然「第二下落在哪」在日志里根本不存在（复核点名的 A1）。atMs 是相对本次请求开始。
+    # 不然「第二下落在哪」在日志里根本不存在（复核点名的 A1）。
+    # 每一下按下之前再核一次指针：两下之间被抢针时，不能拿旧点接着按；停在中途就
+    # 如实回报「已经发出几下」，上层保留前 k−1 下、把被拒的那下记成 pressed:0，不重放整组。
     $presses = New-Object System.Collections.ArrayList
+    $abortedAtPress = -1
+    $abortCursor = $null
     for ($i = 0; $i -lt $clicks; $i++) {
+        if ($null -ne $argsIn.guardAt) {
+            $gp = Get-CursorPoint
+            $ok = $null -ne $gp
+            if ($ok) { $ok = ([Math]::Abs($gp.x - $gx) -le $tol) -and ([Math]::Abs($gp.y - $gy) -le $tol) }
+            if (-not $ok) { $abortedAtPress = $i; $abortCursor = $gp; break }
+        }
+        $entry = [ordered]@{
+            atMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+            atUtc = [DateTime]::UtcNow.ToString('o')
+        }
+        $beforePress = Get-CursorPoint
+        if ($null -ne $beforePress) { $entry.cursorBeforeDown = $beforePress }
         [DshWin]::Button($down)
         if ($holdMs -gt 0) { Start-Sleep -Milliseconds $holdMs } else { Start-Sleep -Milliseconds 20 }
         [DshWin]::Button($up)
         $pressPoint = Get-CursorPoint
-        $entry = [ordered]@{ atMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds }
         if ($null -ne $pressPoint) { $entry.cursor = $pressPoint }
         [void]$presses.Add($entry)
         if ($i -lt ($clicks - 1)) { Start-Sleep -Milliseconds 70 }
+    }
+    if ($abortedAtPress -ge 0) {
+        # 已经发出的那几下照实回报；被拒的那一下由上层记成 pressed:0。
+        $partial = [ordered]@{
+            acted = $(if ($presses.Count -gt 0) { 'click' } else { 'none' })
+            aborted = 'cursor-moved'
+            abortedAtPress = $abortedAtPress
+            x = $x; y = $y; button = $button; clicks = $clicks
+            cursor = $abortCursor
+            guardAt = [ordered]@{ x = $gx; y = $gy; tolerance = $tol }
+            tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        }
+        if ($presses.Count -gt 0) { $partial.presses = $presses }
+        return $partial
     }
     # 光标实测位置：请求值不等于落点（被别的窗口拒绝、系统吸边、显示器边界）时，
     # 只有这个数字能说明真相。取不到就不给字段——上层会报「未知」，不再拿请求点顶替。
@@ -1662,7 +1691,7 @@ function Invoke-Click($argsIn) {
         $result.cursorX = $after.x
         $result.cursorY = $after.y
     }
-    if ($presses.Count -gt 1) { $result.presses = $presses }
+    if ($presses.Count -ge 1) { $result.presses = $presses }
     return $result
 }
 
