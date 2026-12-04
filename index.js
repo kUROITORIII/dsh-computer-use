@@ -8,7 +8,7 @@
  * @module dsh-computer-use-windows
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -606,6 +606,14 @@ export function apply(ctx, config) {
     } catch {
       haloProcess = undefined
     }
+  }
+
+  // 光晕只在「我在操作」的时候出现：每个动作都刷新这个时间戳，最后一次动作之后约
+  // 2.5 秒开始淡出。用户自己用鼠标时，指针上不会一直挂着一团光。
+  const haloActivityPath = path.join(tmpdir(), 'dsh-cursor-halo-activity')
+  const touchHaloActivity = () => {
+    if (haloProcess === undefined) return
+    try { writeFileSync(haloActivityPath, String(Date.now())) } catch { /* 纯观感，失败不算错 */ }
   }
 
   const presence = new Presence({    scriptPath: fileURLToPath(new URL('./scripts/overlay.ps1', import.meta.url)),
@@ -1437,7 +1445,14 @@ export function apply(ctx, config) {
         closed = true
         presence.dispose()
         if (haloProcess !== undefined) {
-          try { haloProcess.kill() } catch { /* 它自己也会退 */ }
+          // 光晕走 cmd.exe /c 起 powershell，杀 cmd 带不走它的子进程：实测重载后旧光晕
+          // 成了孤儿、还占着 PID 锁，新起的那个看到锁就退——界面上就一直没有新光晕。
+          // 所以按进程树杀。
+          try {
+            if (haloProcess.pid !== undefined) {
+              spawnSync('taskkill', ['/PID', String(haloProcess.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+            }
+          } catch { /* 它自己也会退 */ }
           haloProcess = undefined
         }
         host.dispose()
@@ -1771,6 +1786,7 @@ export function apply(ctx, config) {
         // The user's brake comes first: while paused there is nothing to attempt,
         // so this must not reach the approval card or the failure counter.
         if (paused) throw new PausedError(PAUSE_ERROR)
+        touchHaloActivity()
         const failures = failuresOf(exec)
         if (failures >= settings.failureLimit) {
           throw new Error(
@@ -5536,6 +5552,7 @@ export function apply(ctx, config) {
           const step = planned[index] ?? {}
           const label = stepLabel(step)
           setStatus(`第 ${index + 1}/${planned.length} 步：${label}`)
+          touchHaloActivity()
           try {
             done.push(await runBatchStep(step, exec))
           } catch (error) {
