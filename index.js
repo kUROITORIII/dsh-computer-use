@@ -4967,8 +4967,15 @@ export function apply(ctx, config) {
           requested: { x: mapped.screenX, y: mapped.screenY },
           landed: pressLanded,
           landedMissing: pressLanded === undefined ? true : undefined,
+          // 第 i 下的「按下前指针」就是上一下按下后的实测位置：两下之间没有再移动指针。
+          cursorBeforeDown: i === 1
+            ? cursorBeforeDown
+            : (groupPresses[i - 1]?.cursor ?? undefined),
           hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
           miss: pressMissed,
+          // 整组同一次调用：tookMs 记整次调用的耗时；这一下按下的相对时刻放 pressAtMs。
+          tookMs: Number.isInteger(first?.tookMs) ? first.tookMs : undefined,
+          pressAtMs: Number.isInteger(press.atMs) ? press.atMs : undefined,
           groupOf: pressOneSeq,
           pressIndex: i + 1,
           clickSeq: seq,
