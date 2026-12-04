@@ -14,7 +14,22 @@ public class Halo52 {
 }
 "@
 
-# Only one halo at a time: a reload or a manual launch must not stack rings.
+# Exactly one halo at a time. A reload spawns a new process while the old one may
+# still be alive (disposal does not always run), so the first one to take the PID
+# lock wins and every later one exits immediately. The lock is removed on close.
+$lockPath = Join-Path $env:TEMP 'dsh-cursor-halo.pid'
+if (Test-Path $lockPath) {
+    $oldPid = 0
+    $raw = (Get-Content $lockPath -Raw -ErrorAction SilentlyContinue)
+    if ($raw) { [void][int]::TryParse($raw.Trim(), [ref]$oldPid) }
+    if ($oldPid -gt 0) {
+        $alive = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+        if ($alive -and $alive.ProcessName -eq 'powershell') { exit }
+    }
+}
+[System.IO.File]::WriteAllText($lockPath, [string]$PID, (New-Object System.Text.UTF8Encoding($false)))
+
+# Belt and braces: clear any stray instances that slipped past the lock.
 $self = $PID
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like '*cursor-halo.ps1*' -and $_.ProcessId -ne $self } |
@@ -83,6 +98,14 @@ $form.Add_Shown({
     # LAYERED | TRANSPARENT (click-through) | TOOLWINDOW (no alt-tab)
     [void][Halo52]::SetWindowLong($form.Handle, -20, ($ex -bor 0x20 -bor 0x80000 -bor 0x80))
     $timer.Start()
+})
+
+$form.Add_FormClosed({
+    try {
+        if ((Get-Content $lockPath -Raw -ErrorAction SilentlyContinue).Trim() -eq [string]$PID) {
+            Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
 })
 
 [System.Windows.Forms.Application]::Run($form)
