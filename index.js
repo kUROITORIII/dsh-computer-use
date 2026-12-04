@@ -4810,6 +4810,12 @@ export function apply(ctx, config) {
       // 这跟悬停是两件事——悬停是「决定要不要点」，guardAt 是「已经决定点，按下那一刻还在不在」。
       // 连点「下一步」不会误伤：只要每次实测都在请求点 ±2 px 内就照常按下。
       const guardArg = { guardAt: { x: mapped.screenX, y: mapped.screenY, tolerance: 2 } }
+      // 0.30.69：和 guardAt 并列，把「期望按下的是什么」交给宿主，每一下 down 之前
+      // 在宿主里再核一次身份（指针没动、控件换了也能拦住）。只在按名字点（target）时带：
+      // 纯坐标没有独立期望，anchor 只能证明标签位置。
+      const expectArg = typeof expectedControlName === 'string' && expectedControlName.trim().length > 0
+        ? { expectHit: { name: expectedControlName.trim(), ancestors: 4 } }
+        : {}
       const first = await host.request('click', {
         x: mapped.screenX,
         y: mapped.screenY,
@@ -4817,14 +4823,18 @@ export function apply(ctx, config) {
         clicks,
         ancestors: true,
         glideMs: settings.glideMs,
+        ...expectArg,
         ...guardArg,
         ...panelArg,
       })
-      // host 在「按下前的最后一次核对待不上」时会拒绝按下（guardAt，0.30.46 起）。
+      // host 在「按下前的最后一次核对待不上」时会拒绝按下（guardAt，0.30.46 起）；
+      // 0.30.69 起还会因为「这一点上压着的已经不是目标控件」拒绝（hit-mismatch）。
       if (first?.acted === 'none') {
-        const why = first.aborted === 'cursor-moved'
-          ? `指针没能停在目标上（实测 ${first.cursor?.x},${first.cursor?.y}，要求 ${first.guardAt?.x},${first.guardAt?.y}±${first.guardAt?.tolerance ?? 2}）`
-          : '读不到光标位置，无法确认指针停在目标上'
+        const why = first.aborted === 'hit-mismatch'
+          ? `按下前看到这一点上压着 ${hitLabel(first.hitBeforeDown)}，不是 ${expectedLabel}`
+          : first.aborted === 'cursor-moved'
+            ? `指针没能停在目标上（实测 ${first.cursor?.x},${first.cursor?.y}，要求 ${first.guardAt?.x},${first.guardAt?.y}±${first.guardAt?.tolerance ?? 2}）`
+            : '读不到光标位置，无法确认指针停在目标上'
         // 拒绝也要留一条：复核明确要求「已请求、实际按下 0 次」可查。
         logClick({
           at: new Date().toISOString(),
@@ -4839,6 +4849,8 @@ export function apply(ctx, config) {
           aborted: first.aborted ?? 'cursor-unknown',
           cursor: first.cursor,
           guardAt: first.guardAt,
+          hitBeforeDown: first.hitBeforeDown,
+          foreign: first.foreign,
           snapped: snappedNote.length > 0 && !snapSuppressed,
           cold: treeLooksCold,
           aligned: lastAlignChanged,
@@ -4991,6 +5003,8 @@ export function apply(ctx, config) {
         cursorBeforeDown,
         cursorAfterUp: firstPressRecord?.cursor != null ? firstPressRecord.cursor : undefined,
         heldDriftPx: firstHeldDrift,
+        expect: firstPressRecord?.expect,
+        expectHit: first.expectHit,
         hover: hoverReport === undefined
           ? undefined
           : {
@@ -5057,6 +5071,7 @@ export function apply(ctx, config) {
             : (i === 1 ? cursorBeforeDown : (groupPresses[i - 1]?.cursor ?? undefined)),
           cursorAfterUp: press.cursor != null ? press.cursor : undefined,
           heldDriftPx: pressDrift,
+          expect: press.expect,
           hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
           miss: pressMissed,
           // 整组同一次调用：tookMs 记整次调用的耗时；这一下按下的相对时刻放 pressAtMs。
@@ -5098,11 +5113,15 @@ export function apply(ctx, config) {
           abortedAtPress: first.abortedAtPress,
           cursor: first.cursor == null ? undefined : first.cursor,
           guardAt: first.guardAt,
+          hitBeforeDown: first.hitBeforeDown,
+          foreign: first.foreign,
           clickSeq: seq,
         })
-        const abortWhy = abortReason === 'cursor-unknown'
-          ? '读不到光标位置，没法确认指针还停在目标上'
-          : `指针没停在目标上（实测 ${first.cursor?.x ?? '?'},${first.cursor?.y ?? '?'}）`
+        const abortWhy = abortReason === 'hit-mismatch'
+          ? `按下前这一点上压着的已经不是目标（看到 ${hitLabel(first.hitBeforeDown)}）`
+          : abortReason === 'cursor-unknown'
+            ? '读不到光标位置，没法确认指针还停在目标上'
+            : `指针没停在目标上（实测 ${first.cursor?.x ?? '?'},${first.cursor?.y ?? '?'}）`
         notes.push(`⚠ 连击在第 ${first.abortedAtPress + 1} 下之前被停下：${abortWhy}——`
           + `前面 ${groupPresses.length} 下已经按下，这一下没有按；不会自动重放整组。`)
       }

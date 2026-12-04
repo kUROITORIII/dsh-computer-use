@@ -1644,8 +1644,33 @@ function Invoke-Click($argsIn) {
     $abortedAtPress = -1
     $abortCursor = $null
     $abortReason = 'cursor-moved'
+    # expectHit：按下前在这一点上再问一次「压着的是谁」，和 guardAt 并列。
+    # guardAt 回答「指针还在不在」，这一条回答「指针底下还是不是那个控件」——
+    # 同框换按钮、列表原地换行都是指针没动而身份变了。只有判成 different 才拒；
+    # 看不清（unknown）照常按，由上层决定要不要提示。
+    $expectName = ''
+    $expectType = ''
+    $expectDepth = 4
+    if ($null -ne $argsIn.expectHit) {
+        if ($null -ne $argsIn.expectHit.name) { $expectName = ([string]$argsIn.expectHit.name).Trim() }
+        if ($null -ne $argsIn.expectHit.type) { $expectType = [string]$argsIn.expectHit.type }
+        if ($null -ne $argsIn.expectHit.ancestors) {
+            $expectDepth = Get-AncestorDepth $argsIn.expectHit.ancestors
+            if ($expectDepth -lt 1) { $expectDepth = 4 }
+        }
+    }
+    $expectCheck = $null
+    $expectTookMs = 0
     for ($i = 0; $i -lt $clicks; $i++) {
         $beforePress = $null
+        if ($expectName.Length -gt 0) {
+            # 先核身份、再核指针：指针那次采样要离 down 最近，不能被 UIA 调用隔开。
+            $expectCheck = Test-ExpectedHit $x $y $expectName $expectDepth
+            $expectTookMs = $expectTookMs + [int]$expectCheck.tookMs
+            if ($expectCheck.verdict -eq 'different') {
+                $abortedAtPress = $i; $abortCursor = Get-CursorPoint; $abortReason = 'hit-mismatch'; break
+            }
+        }
         if ($null -ne $argsIn.guardAt) {
             # 一次采样同时用于核对和回报：核对通过后再读一次，读到的是核对之后才发生的位置，
             # 那一下可能已经偏离，回报里却看不出来。
@@ -1665,6 +1690,7 @@ function Invoke-Click($argsIn) {
             atUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + 'Z'
         }
         if ($null -ne $beforePress) { $entry.cursorBeforeDown = $beforePress }
+        if ($null -ne $expectCheck) { $entry.expect = $expectCheck.verdict }
         [DshWin]::Button($down)
         if ($holdMs -gt 0) { Start-Sleep -Milliseconds $holdMs } else { Start-Sleep -Milliseconds 20 }
         [DshWin]::Button($up)
@@ -1681,8 +1707,15 @@ function Invoke-Click($argsIn) {
             abortedAtPress = $abortedAtPress
             abortedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + 'Z'
             x = $x; y = $y; button = $button; clicks = $clicks
-            guardAt = [ordered]@{ x = $gx; y = $gy; tolerance = $tol }
             tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
+        }
+        if ($null -ne $argsIn.guardAt) { $partial.guardAt = [ordered]@{ x = $gx; y = $gy; tolerance = $tol } }
+        if ($abortReason -eq 'hit-mismatch') {
+            # 期望的是谁、实际压着谁、是哪个具名可操作控件让它判成「换人了」。
+            $partial.expected = [ordered]@{ type = $expectType; name = $expectName }
+            if ($null -ne $expectCheck.hit) { $partial.hitBeforeDown = $expectCheck.hit }
+            if ($null -ne $expectCheck.foreign) { $partial.foreign = $expectCheck.foreign }
+            $partial.expectTookMs = $expectTookMs
         }
         # 读不到光标就不给这个字段：给 null 会让上层把「没测到」当成一个坐标。
         if ($null -ne $abortCursor) { $partial.cursor = $abortCursor }
@@ -1703,6 +1736,14 @@ function Invoke-Click($argsIn) {
         $result.cursorY = $after.y
     }
     if ($presses.Count -ge 1) { $result.presses = $presses }
+    if ($null -ne $expectCheck) {
+        # 最后一下的结论；看不清时把读到的东西带回去，上层才说得出「没确认的是什么」。
+        $result.expectHit = [ordered]@{ verdict = $expectCheck.verdict; tookMs = $expectTookMs }
+        if ($expectCheck.verdict -ne 'ok') {
+            if ($null -ne $expectCheck.hit) { $result.expectHit.hit = $expectCheck.hit }
+            if ($null -ne $expectCheck.error) { $result.expectHit.error = $expectCheck.error }
+        }
+    }
     return $result
 }
 
@@ -2271,7 +2312,84 @@ function Test-HitCoversWindow($element, [int]$x, [int]$y) {
     } catch { return $false }
 }
 
-function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false, [bool]$retryCold = $false) {
+# `ancestors` 参数：true = 2 层（老口径），数字 = 那么多层（封顶 8），其它 = 不带。
+function Get-AncestorDepth($value) {
+    if ($null -eq $value) { return 0 }
+    if ($value -is [bool]) { if ($value) { return 2 } else { return 0 } }
+    $n = 0
+    try { $n = [int]$value } catch { return 0 }
+    if ($n -lt 0) { return 0 }
+    if ($n -gt 8) { return 8 }
+    return $n
+}
+
+# 名字容差比较，和 index.js 的 sameNameTolerant 同口径：去掉截断尾巴后相等，
+# 或一个是另一个的前缀（find 把名字截到 160 字，命中给的是全名）。
+function Test-SameUiName([string]$a, [string]$b) {
+    $tail = [char[]]@([char]0x2026, ' ')
+    $l = ([string]$a).Trim().TrimEnd($tail)
+    $r = ([string]$b).Trim().TrimEnd($tail)
+    if ($l.EndsWith('...')) { $l = $l.Substring(0, $l.Length - 3) }
+    if ($r.EndsWith('...')) { $r = $r.Substring(0, $r.Length - 3) }
+    if ($l -ceq $r) { return $true }
+    if ($l.Length -eq 0 -or $r.Length -eq 0) { return $false }
+    return $l.StartsWith($r, [System.StringComparison]::Ordinal) -or $r.StartsWith($l, [System.StringComparison]::Ordinal)
+}
+
+# 能「被按」的类型：index.js 的 CONTROL_HIT_TYPES 与 IDEMPOTENT_HIT_TYPES 的并集。
+$script:InteractiveHitTypes = @(
+    'Button', 'MenuItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'TabItem', 'ComboBox', 'Edit',
+    'TreeItem', 'ListItem', 'SplitButton'
+)
+
+# 纯判定（不碰 UIA，方便离线核）：命中链 = 命中自己 + 祖先（近的在前）。
+# - ok：链上有人叫期望的名字——命中的是目标自己或它的子孙。
+# - different：链上没有目标，却有一个**具名的可操作控件**——指针底下换人了。
+# - unknown：整窗容器（冷树）、无名容器、纯文本——看不清，不拦。
+function Get-ExpectVerdict($hit, [string]$expectName) {
+    $out = [ordered]@{ verdict = 'unknown' }
+    if ($null -eq $hit) { return $out }
+    if ($hit.coldStill -eq $true) { return $out }
+    $chain = New-Object System.Collections.ArrayList
+    $self = [ordered]@{ type = [string]$hit.controlType; name = [string]$hit.name }
+    $null = $chain.Add($self)
+    foreach ($entry in @($hit.ancestors)) { if ($null -ne $entry) { $null = $chain.Add($entry) } }
+    foreach ($entry in $chain) {
+        $entryName = ([string]$entry.name).Trim()
+        if ($entryName.Length -gt 0 -and (Test-SameUiName $entryName $expectName)) { $out.verdict = 'ok'; return $out }
+    }
+    foreach ($entry in $chain) {
+        $entryName = ([string]$entry.name).Trim()
+        if ($entryName.Length -gt 0 -and ($script:InteractiveHitTypes -contains [string]$entry.type)) {
+            $out.verdict = 'different'
+            $out.foreign = [ordered]@{ type = [string]$entry.type; name = $entryName }
+            return $out
+        }
+    }
+    return $out
+}
+
+# 按下前的身份核对。任何异常都只算「看不清」：这一步不许把一次正常点击变成报错。
+function Test-ExpectedHit([int]$x, [int]$y, [string]$expectName, [int]$depth) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $hit = $null
+    $problem = $null
+    try { $hit = Get-HitAt $x $y $depth $true } catch { $problem = [string]$_.Exception.Message }
+    $out = Get-ExpectVerdict $hit $expectName
+    if ($null -ne $hit) {
+        $out.hit = [ordered]@{
+            controlType = $hit.controlType
+            name        = $hit.name
+            rect        = $hit.rect
+            ancestors   = $hit.ancestors
+        }
+    }
+    if ($null -ne $problem) { $out.error = $problem }
+    $out.tookMs = [int]$watch.ElapsedMilliseconds
+    return $out
+}
+
+function Get-HitAt([int]$x, [int]$y, [int]$ancestorDepth = 0, [bool]$retryCold = $false) {
     Initialize-Uia
     $point = New-Object System.Windows.Point ([double]$x), ([double]$y)
     # 辅助进程是 STA 启动的（host.js 传了 -Sta），UIA 客户端要求这个线程模型。
@@ -2321,7 +2439,7 @@ function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false, [bool]$retry
         hwnd        = $root
         window      = $windowTitle
     }
-    if ($withAncestors) { $hit.ancestors = Get-HitAncestors $element 2 }
+    if ($ancestorDepth -gt 0) { $hit.ancestors = Get-HitAncestors $element $ancestorDepth }
     # 总是带这两个字段：coldRetries=重问了几次，coldStill=问完仍是整窗容器。
     # 0 / false 也必须带——调用方靠「字段在不在」区分新老 host。不带的话它会把
     # 「这次没重问」当成老 host，再拿裁剪后的截图面积自己重探：实测每次白花约 180 ms，
@@ -2335,8 +2453,9 @@ function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false, [bool]$retry
 # 多点：{points: [{x, y}, ...]} -> {hits: [...]}，一个请求问完所有候选行，
 # 省掉 anchor 解析时每个候选一次的往返；单点失败只让那一项 ok=false。
 function Invoke-Hit($argsIn) {
-    # ancestors:true 时每个命中多带最多 2 层祖先 [{type,name}]；默认不带（吸附探测高频调用）。
-    $withAncestors = $argsIn.ancestors -eq $true
+    # ancestors:true 时每个命中多带最多 2 层祖先 [{type,name}]，给数字就带那么多层（封顶 8）；
+    # 默认不带（吸附探测高频调用）。
+    $withAncestors = Get-AncestorDepth $argsIn.ancestors
     if ($null -ne $argsIn.points) {
         $hits = New-Object System.Collections.ArrayList
         foreach ($point in @($argsIn.points)) {
@@ -3014,7 +3133,7 @@ function Invoke-Request($request) {
                 # 模型据此以为没点中，会再点一次，重复触发动作。
                 $hitAfter = $null
                 # 穿透状态下只有这一次机会读到下面是谁，所以 click 也认 ancestors:true。
-                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) ($argsIn.ancestors -eq $true) $true } catch { }
+                try { $hitAfter = Get-HitAt ([int]$argsIn.x) ([int]$argsIn.y) (Get-AncestorDepth $argsIn.ancestors) $true } catch { }
                 if ($result -is [System.Collections.IDictionary]) {
                     $result['slipped'] = $true
                     if ($null -ne $hitBefore) { $result['hitBefore'] = $hitBefore }
