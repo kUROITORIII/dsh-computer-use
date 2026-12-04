@@ -27,6 +27,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 public class DshHaloForm : Form {
@@ -128,6 +129,11 @@ public static class DshHalo {
         half = size / 2;
         dpiScale = s;
         double R = RadiusLogical * s;
+        // A DPI change (or a monitor switch) rebuilds the canvas; the old bitmaps have
+        // GDI handles behind them and must not be left to the GC.
+        if (glow != null) { glow.Dispose(); glow = null; }
+        if (gfx != null) { gfx.Dispose(); gfx = null; }
+        if (canvasBmp != null) { canvasBmp.Dispose(); canvasBmp = null; }
         glow = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         BitmapData data = glow.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         int stride = data.Stride;
@@ -195,9 +201,13 @@ public static class DshHalo {
             DateTime stamp = File.GetLastWriteTime(clickLog);
             if (stamp > lastStamp) {
                 lastStamp = stamp;
-                pulseAt = now;
-                hasPulse = true;
-                pulsed = true;
+                // The log also carries result records and refusals (pressed:0); those are
+                // not a press and must not make the ring ripple.
+                if (IsPressRecord(LastLogLine())) {
+                    pulseAt = now;
+                    hasPulse = true;
+                    pulsed = true;
+                }
             }
         }
 
@@ -216,16 +226,18 @@ public static class DshHalo {
         lastCursor = p;
         hasLastCursor = true;
 
+        // The person moving the pointer while nothing is happening means they took over.
+        // This branch has to win over the fade-in: when both run in the same tick they
+        // cancel out (+dt/160 and -dt/200) and the glow never gets out of the way.
+        bool steering = idle > 300.0 && moved > UserMovePx * dpiScale;
         if (pulsed) visible = 1.0;
+        else if (steering) visible = Math.Max(0.0, visible - dt / 200.0);
         else if (idle <= IdleHoldMs) visible = Math.Min(1.0, visible + dt / FadeInMs);
         else {
             double t = Math.Min(1.0, (idle - IdleHoldMs) / FadeOutMs);
             double s = t * t * (3.0 - 2.0 * t);
             visible = Math.Min(visible, 1.0 - s);
         }
-        // Nothing has happened for a moment and the pointer is moving: that is the person
-        // steering, not the agent. Get out of the way quickly.
-        if (idle > 300.0 && moved > UserMovePx * dpiScale) visible = Math.Max(0.0, visible - dt / 200.0);
         if (visible < 0.004) visible = 0.0;
 
         double age = hasPulse ? (now - pulseAt).TotalMilliseconds : 99999.0;
@@ -274,6 +286,32 @@ public static class DshHalo {
                 gfx.DrawEllipse(pen, half - r, half - r, 2 * r, 2 * r);
             }
         }
+    }
+
+    // The click log gets one line per event: presses, refusals (pressed:0) and result
+    // observations (kind:result). Only a press should make the ring ripple.
+    static bool IsPressRecord(string line) {
+        if (string.IsNullOrEmpty(line)) return false;
+        if (line.IndexOf("\"kind\":\"result\"", StringComparison.Ordinal) >= 0) return false;
+        if (line.IndexOf("\"pressed\":0", StringComparison.Ordinal) >= 0) return false;
+        return line.IndexOf("pressId", StringComparison.Ordinal) >= 0;
+    }
+
+    // Only the tail matters; the log grows with every press and every observation.
+    static string LastLogLine() {
+        try {
+            using (FileStream fs = new FileStream(clickLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                long length = fs.Length;
+                int take = (int)Math.Min(4096, length);
+                if (take <= 0) return null;
+                fs.Seek(-take, SeekOrigin.End);
+                byte[] buffer = new byte[take];
+                int read = fs.Read(buffer, 0, take);
+                string text = Encoding.UTF8.GetString(buffer, 0, read);
+                int cut = text.LastIndexOf('\n');
+                return cut >= 0 ? text.Substring(cut + 1) : text;
+            }
+        } catch { return null; }
     }
 
     static void Apply(int x, int y) {
