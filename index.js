@@ -3683,6 +3683,9 @@ export function apply(ctx, config) {
     const capture = captures.get(exec.agent?.id ?? '')
     const shotArea = (capture?.screenWidth ?? 0) * (capture?.screenHeight ?? 0)
     await host.request('click', { x: point.x, y: point.y, button: 'move', glideMs: settings.glideMs })
+    // 0.30.54：滑过去本身要 180 ms，预算是**到位之后**才开始算的——否则第一拍就用光
+    // 预算，永远拿不到第二次采样（实测：滑行 180 ms 时 probes 只剩 1）。
+    const arrivedAt = Date.now()
     let hit = await probeHit(point.x, point.y, true)
     let rect = hitRect(hit)
     let verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName)
@@ -3691,7 +3694,7 @@ export function apply(ctx, config) {
     const firstRect = rect
     let stable = false
     let probes = 1
-    const deadline = startedAt + HOVER_BUDGET_MS
+    const deadline = arrivedAt + HOVER_BUDGET_MS
     while (verdict !== 'different' && !(verdict === 'ok' && stable) && Date.now() < deadline) {
       await new Promise((resolve) => { setTimeout(resolve, HOVER_STEP_MS) })
       const next = await probeHit(point.x, point.y, true)
