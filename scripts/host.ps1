@@ -2384,6 +2384,21 @@ function Test-ExpectedHit([int]$x, [int]$y, [string]$expectName, [int]$depth) {
     $problem = $null
     try { $hit = Get-HitAt $x $y $depth $true } catch { $problem = [string]$_.Exception.Message }
     $out = Get-ExpectVerdict $hit $expectName
+    # 0.30.71：判成 different 时把链再往上看（最多 8 层）。目标在深层结构里时，
+    # 4 层以内常常只看到「命中自己」那个具名控件，会把「点到目标的子孙」误判成换人。
+    # 只有准备拒绝才多付这一次探测，正常按下不多花时间。
+    if ($out.verdict -eq 'different' -and $depth -lt 8 -and $null -ne $hit) {
+        $deepHit = $null
+        try { $deepHit = Get-HitAt $x $y 8 $false } catch { }
+        if ($null -ne $deepHit) {
+            $deepOut = Get-ExpectVerdict $deepHit $expectName
+            if ($deepOut.verdict -ne 'different') {
+                $out = $deepOut
+                $out.deepRetry = $true
+                $hit = $deepHit
+            }
+        }
+    }
     if ($null -ne $hit) {
         $out.hit = [ordered]@{
             controlType = $hit.controlType

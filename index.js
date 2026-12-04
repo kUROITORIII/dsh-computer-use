@@ -3281,9 +3281,13 @@ export function apply(ctx, config) {
    */
   const TEXT_HIT_TYPES = new Set(['Text', 'Document', 'Pane', 'Group', 'Custom'])
 
-  /** 问一个屏幕点命中什么；取不到返回 undefined。 */
-  async function probeHit(screenX, screenY, withAncestors = false) {
-    const body = withAncestors ? { x: screenX, y: screenY, ancestors: true } : { x: screenX, y: screenY }
+  /** 问一个屏幕点命中什么；取不到返回 undefined。
+   *  第三个参数：`true` = 老口径 2 层祖先；数字 = 那么多层（最常用的探针用 2 层，
+   *  0.30.71 起准备拒绝时会用 8 层再看一眼，救回「目标在深层」的误拒）。 */
+  async function probeHit(screenX, screenY, ancestorDepth = 0) {
+    const depth = ancestorDepth === true ? 2 : (Number.isInteger(ancestorDepth) ? ancestorDepth : 0)
+    const withAncestors = depth > 0
+    const body = withAncestors ? { x: screenX, y: screenY, ancestors: depth } : { x: screenX, y: screenY }
     try {
       return await host.request('hit', body, HIT_TIMEOUT_MS)
     } catch {
@@ -3723,6 +3727,10 @@ export function apply(ctx, config) {
       return sameLabel(`${String(entry?.type ?? '元素')}「${ancestorName.length > 0 ? ancestorName : '<无标题>'}」`, expectedLabel)
     })
     if (underExpected) return 'ok'
+    // 0.30.71：名字对上就算「点到的是目标的子孙」——不再要求类型也完全相等。
+    // UIA 常把同一行报成不同类型（行是 TreeItem，子元素是 ListItem/Group），
+    // 只比类型会把「压着目标自己的子元素」判成换人。
+    if (wanted.length > 0 && ancestors.some((entry) => sameNameTolerant(entry?.name, wanted))) return 'ok'
     // 命中自己不是目标的名字，但它是**另一个具名可交互控件**的子孙：同框换按钮之后，
     // 命中的往往是新按钮里的文字（Text），而它的外框和旧按钮完全重合——只看
     // 「小块整个落在目标框里」会放行。0.30.65 的 A3 真机样本就是这么按到了 B。
@@ -3794,6 +3802,20 @@ export function apply(ctx, config) {
       rect = nextRect
       verdict = judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName)
     }
+    let deepRescue = false
+    if (verdict === 'different') {
+      // 0.30.71：准备拒绝之前，再把链往上看一次（最多 8 层）。目标常常在更深的
+      // 结构里（Chromium 的列表行、行里套整行链接），2 层的链只够看到命中自己，
+      // 于是「点到的是目标的子孙」被当成「换人了」。只有要拒才多付这一次探测。
+      const deep = await probeHit(point.x, point.y, 8)
+      const deepVerdict = judgeHoverHit(deep, expected, expectedLabel, shotArea, expectedName)
+      if (deepVerdict !== 'different' && deep !== undefined) {
+        hit = deep
+        rect = hitRect(hit)
+        verdict = deepVerdict
+        deepRescue = true
+      }
+    }
     const consistent = firstVerdict === 'ok' && verdict === 'ok' && stable
     return {
       verdict,
@@ -3803,6 +3825,7 @@ export function apply(ctx, config) {
       consistent,
       firstVerdict,
       probes,
+      deepRescue,
       elapsedMs: Date.now() - startedAt,
       label: hitLabel(hit),
     }
