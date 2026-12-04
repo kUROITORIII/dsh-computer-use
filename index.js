@@ -3695,6 +3695,17 @@ export function apply(ctx, config) {
       return `${String(entry?.type ?? '元素')}「${ancestorName.length > 0 ? ancestorName : '<无标题>'}」` === expectedLabel
     })
     if (underExpected) return 'ok'
+    // 命中自己不是目标的名字，但它是**另一个具名可交互控件**的子孙：同框换按钮之后，
+    // 命中的往往是新按钮里的文字（Text），而它的外框和旧按钮完全重合——只看
+    // 「小块整个落在目标框里」会放行。0.30.65 的 A3 真机样本就是这么按到了 B。
+    if (name.length > 0 && name !== wanted) {
+      const foreignOwner = ancestors.find((entry) => {
+        const type = String(entry?.type ?? '')
+        const ownerName = typeof entry?.name === 'string' ? entry.name.trim() : ''
+        return ownerName.length > 0 && CONTROL_HIT_TYPES.has(type) && ownerName !== wanted
+      })
+      if (foreignOwner !== undefined) return 'different'
+    }
     // 名字不同的具名控件：**可操作**的一律算冲突；不可操作的那些（Chromium 常把按钮
     // 报成 Group/Pane，WinForms 的按钮也报 Pane）只有「明显小于目标、整块塞在里面」
     // 才当子元素放行——同框替换必然不满足这个，于是也能拦住。
