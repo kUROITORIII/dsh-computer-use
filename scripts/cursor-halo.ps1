@@ -14,6 +14,12 @@ public class Halo52 {
 }
 "@
 
+# Only one halo at a time: a reload or a manual launch must not stack rings.
+$self = $PID
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*cursor-halo.ps1*' -and $_.ProcessId -ne $self } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 $pulseFile = Join-Path $env:TEMP 'dsh-click-log.jsonl'
 $size = 160
 $half = [int]($size / 2)
