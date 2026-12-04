@@ -288,7 +288,7 @@ window.__ModuleLoader__.load({
           h(ToggleRow, { key: 'clickSnap', name: 'clickSnap', label: '点击吸附到控件中心', hint: '坐标落在控件边缘时自动吸到它的中心；附近有多个控件就不动', value: values.clickSnap, disabled, onWrite: write }),
           h(NumberRow, { key: 'snapRadius', name: 'snapRadius', label: '吸附半径', hint: '像素；点落在控件外多远还能吸回来', value: values.snapRadius, disabled, onWrite: write }),
           h(ToggleRow, { key: 'verifyClick', name: 'verifyClick', label: '点击后核对落点', hint: '报告真实光标位置、点到什么，并检查画面有没有变化', value: values.verifyClick, disabled, onWrite: write }),
-          h(ToggleRow, { key: 'retryOnMiss', name: 'retryOnMiss', label: '没点中时自动重试一次', hint: '只在第一次落点确实在目标外、且没打到别的控件时', value: values.retryOnMiss, disabled, onWrite: write }),
+          h(ToggleRow, { key: 'retryOnMiss', name: 'retryOnMiss', label: '没点中时自动重试一次', hint: '按下之前已经核对指针，落点偏出只在核对不可用时才会发生；确实落空且没打到别的控件才重试', value: values.retryOnMiss, disabled, onWrite: write }),
         ]),
         group('成本', '截图是这里最贵的东西：一图约 1.8k token，文字清单约 0.5k。', [
           h(NumberRow, { key: 'maxImageWidth', name: 'maxImageWidth', label: '截图下采样宽度', hint: '1596 正好贴模型 patch 网格，改大只会更贵', value: values.maxImageWidth, disabled, onWrite: write }),

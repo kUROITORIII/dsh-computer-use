@@ -309,7 +309,7 @@ export const Config = z.object({
   clickSnap: boolField(true, '点击前把坐标吸附到附近控件的正中心'),
   snapRadius: numberField(24, '吸附半径（像素）'),
   verifyClick: boolField(true, '点击后核对落点，并检查画面是否真的变了'),
-  retryOnMiss: boolField(true, '落点没进目标控件时，按控件中心自动重试一次'),
+  retryOnMiss: boolField(true, '落点没进目标控件时，按控件中心自动重试一次（按下之前已经核对过指针，落点偏出只在核对不可用的场景才会发生）'),
   hoverVerify: boolField(true, '按名字点（target）之前先把指针移过去、再确认压着的仍是那个控件；对不上就不按'),
   glideMs: numberField(180, '指针移动的动画时长（毫秒，0 = 一步跳到位）。观感更像人手，代价是每次移动多这么久'),
   cursorHalo: boolField(true, '指针外面画一圈蓝色光晕，按下时脉冲一下（纯观感，窗口点击穿透、不挡操作）'),
@@ -4879,6 +4879,12 @@ export function apply(ctx, config) {
         : (abortedMidGroup ? undefined : cursorAfter)
       const landedMeasured = landedCursor !== undefined
       const landed = landedMeasured ? { x: landedCursor.x, y: landedCursor.y } : undefined
+      // 按下到松开之间的位移：落点按按下点记，但如果这几百毫秒里指针被带走，那一下
+      // 会变成一次微型拖拽——单独留字段和提示，别让它悄悄消失。
+      const firstHeldDrift = firstPressRecord?.cursorBeforeDown != null && firstPressRecord?.cursor != null
+        ? Math.round(Math.hypot(firstPressRecord.cursor.x - firstPressRecord.cursorBeforeDown.x,
+          firstPressRecord.cursor.y - firstPressRecord.cursorBeforeDown.y))
+        : undefined
       // 命中必须在点击之后取：菜单、浮层、焦点都是这一下才出现的。
       // 但如果这一点上压着插件自己的浮层，host 已经把它临时穿透再点，并在穿透
       // 状态下读好了「下面是什么」（hitAfter）。等浮层还回来再 probe，只会读到
@@ -4889,6 +4895,10 @@ export function apply(ctx, config) {
         ? first.hitAfter
         : await probeHit(mapped.screenX, mapped.screenY, true)
       const notes = []
+      if (firstHeldDrift !== undefined && firstHeldDrift > 2) {
+        notes.push(`⚠ 按下到松开之间指针移动了 ${firstHeldDrift} px（可能变成了一次微小拖动）；`
+          + '落点按按下点记，这一段位移在日志的 cursorAfterUp / heldDriftPx 里。')
+      }
       if (hoverReport !== undefined) {
         if (hoverReport.verdict === 'unknown') {
           notes.push(`⚠ 悬停复核没看清这一点上压着什么（读到 ${hoverReport.label}，${hoverReport.probes} 次命中 / ${hoverReport.elapsedMs} ms）——`
@@ -4979,6 +4989,8 @@ export function apply(ctx, config) {
         landed: landedMeasured ? landed : undefined,
         landedMissing: landedMeasured ? undefined : true,
         cursorBeforeDown,
+        cursorAfterUp: firstPressRecord?.cursor != null ? firstPressRecord.cursor : undefined,
+        heldDriftPx: firstHeldDrift,
         hover: hoverReport === undefined
           ? undefined
           : {
@@ -5014,6 +5026,12 @@ export function apply(ctx, config) {
         // 与首下同一口径：按下之前的采样才是这一下的落点。
         const pressPoint = press.cursorBeforeDown != null ? press.cursorBeforeDown : press.cursor
         const pressLanded = pressPoint != null ? { x: pressPoint.x, y: pressPoint.y } : undefined
+        const pressDrift = press.cursorBeforeDown != null && press.cursor != null
+          ? Math.round(Math.hypot(press.cursor.x - press.cursorBeforeDown.x, press.cursor.y - press.cursorBeforeDown.y))
+          : undefined
+        if (pressDrift !== undefined && pressDrift > 2) {
+          notes.push(`⚠ 连击第 ${i + 1} 下按下到松开之间指针移动了 ${pressDrift} px（可能变成微小拖动）。`)
+        }
         const pressMissed = expected !== undefined && pressLanded !== undefined
           && !pointInRect(pressLanded.x, pressLanded.y, expected)
         const at = typeof press.atUtc === 'string'
@@ -5037,6 +5055,8 @@ export function apply(ctx, config) {
           cursorBeforeDown: press.cursorBeforeDown !== undefined
             ? press.cursorBeforeDown
             : (i === 1 ? cursorBeforeDown : (groupPresses[i - 1]?.cursor ?? undefined)),
+          cursorAfterUp: press.cursor != null ? press.cursor : undefined,
+          heldDriftPx: pressDrift,
           hit: hit === undefined ? undefined : { type: hit.controlType, name: hit.name, window: hit.window },
           miss: pressMissed,
           // 整组同一次调用：tookMs 记整次调用的耗时；这一下按下的相对时刻放 pressAtMs。
