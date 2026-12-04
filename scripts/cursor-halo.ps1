@@ -55,6 +55,7 @@ public static class DshHalo {
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
 
     const int BaseCanvas = 200;        // logical px; scaled by the monitor DPI
     const int UlwAlpha = 0x02;
@@ -93,7 +94,11 @@ public static class DshHalo {
         activityFile = activityPath;
         // Per-monitor v2 before any window exists, otherwise Windows bitmap-stretches the
         // window on a scaled display and the circle turns into a blurred oval.
+        // powershell.exe has already fixed the *process* awareness by the time this runs,
+        // so the process call usually fails; the thread context is what actually decides
+        // how windows created on this thread are sized, and that one can still be set.
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+        try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch { }
         BuildGlow(1.0);
 
         form = new DshHaloForm();
