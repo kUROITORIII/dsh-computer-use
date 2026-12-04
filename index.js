@@ -4588,11 +4588,14 @@ export function apply(ctx, config) {
           // coldRetries / coldStill — only an OLDER helper leaves the retry to us.
           const captureForGuard = captures.get(exec.agent?.id ?? '')
           const shotArea = (captureForGuard?.screenWidth ?? 0) * (captureForGuard?.screenHeight ?? 0)
-          // 「字段缺席 = 老 host」这条推断不成立：新 host 在没重问时本来就不带
-          // coldRetries/coldStill。有这两个字段就只信 host，没有才轮到自己重探。
+          // 「字段缺席 = 老 host」这条推断不成立：新 host 现在**总是**带 coldRetries/0。
+          // 有这两个字段就只信 host；没有（老 host）才拿截图面积兜底。
+          // 兜底本身也不可靠：裁剪图比按钮还小时，140×40 的按钮会超过「整窗」阈值，
+          // 把正确的命中误判成根容器，再白重探三次（约 180 ms）。
           const helperReportsCold = aimedHit?.coldRetries !== undefined
-          let coversWhole = aimedRect !== undefined && shotArea > 0
-            && aimedRect.width * aimedRect.height >= shotArea * 0.9
+          const hostSaysRoot = aimedHit?.coldStill === true
+          let coversWhole = hostSaysRoot || (!helperReportsCold && aimedRect !== undefined && shotArea > 0
+            && aimedRect.width * aimedRect.height >= shotArea * 0.9)
           if (coversWhole && !helperReportsCold) {
             // Chromium answers the first FromPoint of a rebuild with the window root.
             // Measured recovery is on the NEXT probe (sometimes 20 ms later), so short

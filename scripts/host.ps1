@@ -2282,9 +2282,12 @@ function Get-HitAt([int]$x, [int]$y, [bool]$withAncestors = $false, [bool]$retry
         window      = $windowTitle
     }
     if ($withAncestors) { $hit.ancestors = Get-HitAncestors $element 2 }
-    # 只有真的重问过才带这两个字段：coldRetries=重问了几次，coldStill=问完仍是整窗容器
-    # （真空白处，或树确实没好——调用方据此说「没做落点核对」）。
-    if ($coldRetries -gt 0) { $hit.coldRetries = $coldRetries; $hit.coldStill = $coldStill }
+    # 总是带这两个字段：coldRetries=重问了几次，coldStill=问完仍是整窗容器。
+    # 0 / false 也必须带——调用方靠「字段在不在」区分新老 host。不带的话它会把
+    # 「这次没重问」当成老 host，再拿裁剪后的截图面积自己重探：实测每次白花约 180 ms，
+    # 而且裁剪图比按钮还小，会把正确的按钮误判成「整窗容器」。
+    $hit.coldRetries = $coldRetries
+    $hit.coldStill = $coldStill
     return $hit
 }
 
