@@ -1561,6 +1561,11 @@ function Move-GlideTo([int]$x, [int]$y, [int]$ms) {
         [DshWin]::MoveAbs($x, $y) | Out-Null
         return
     }
+    # 指针已经在那儿（例如悬停复核刚把它滑过去）：别再走一遍动画，省 180 ms。
+    if ([Math]::Abs($from.x - $x) -le 3 -and [Math]::Abs($from.y - $y) -le 3) {
+        [DshWin]::MoveAbs($x, $y) | Out-Null
+        return
+    }
     $steps = [Math]::Max(2, [int]($ms / 16))
     $stepMs = [Math]::Max(1, [int]($ms / $steps))
     for ($i = 1; $i -le $steps; $i++) {
