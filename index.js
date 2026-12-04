@@ -3681,10 +3681,38 @@ export function apply(ctx, config) {
    * 「原位同框把『保存』换成『删除』」会通过——新按钮的框包含探测点，矩形包含恒真，
    * 「名字不同」这件最要紧的事被跳过了。现在具名可操作控件放在包含判定**之前**。
    */
+  /**
+   * 名字比较：`find` 会把长名字截成 160 字再加「…」，而命中和祖先给的是全名——
+   * 只差一个截断尾巴时不能当成「另一个控件」。同名行/长标题这类，全名和截断名
+   * 互相包含也按同一个算（否则悬停复核会把它们判成换人）。
+   */
+  function sameNameTolerant(a, b) {
+    const trim = (text) => String(text ?? '').trim().replace(/[…]+$/, '').replace(/\.{3}$/, '')
+    const left = trim(a)
+    const right = trim(b)
+    if (left === right) return true
+    if (left.length === 0 || right.length === 0) return false
+    return left.startsWith(right) || right.startsWith(left)
+  }
+  /** `类型「名字」` → { 类型, 名字 }；认不出就返回 undefined。 */
+  function labelParts(label) {
+    const match = /^([^「]*)「([^]*?)」$/.exec(String(label ?? ''))
+    return match === null ? undefined : { type: match[1], name: match[2] }
+  }
+  /** 两个控件标签是否指同一个控件：类型相同，且名字在截断容差下相等。 */
+  function sameLabel(a, b) {
+    if (a === b) return true
+    const left = labelParts(a)
+    const right = labelParts(b)
+    if (left === undefined || right === undefined) return false
+    if (left.type !== right.type) return false
+    return sameNameTolerant(left.name, right.name)
+  }
+
   function judgeHoverHit(hit, expected, expectedLabel, shotArea, expectedName) {
     const rect = hitRect(hit)
     if (rect === undefined) return 'unknown'
-    if (hitLabel(hit) === expectedLabel) return 'ok'
+    if (sameLabel(hitLabel(hit), expectedLabel)) return 'ok'
     if (shotArea > 0 && rect.width * rect.height >= shotArea * 0.9) return 'unknown'
     const name = typeof hit?.name === 'string' ? hit.name.trim() : ''
     const kind = String(hit?.controlType ?? '')
@@ -3692,24 +3720,27 @@ export function apply(ctx, config) {
     const ancestors = Array.isArray(hit?.ancestors) ? hit.ancestors : []
     const underExpected = ancestors.some((entry) => {
       const ancestorName = typeof entry?.name === 'string' ? entry.name.trim() : ''
-      return `${String(entry?.type ?? '元素')}「${ancestorName.length > 0 ? ancestorName : '<无标题>'}」` === expectedLabel
+      return sameLabel(`${String(entry?.type ?? '元素')}「${ancestorName.length > 0 ? ancestorName : '<无标题>'}」`, expectedLabel)
     })
     if (underExpected) return 'ok'
     // 命中自己不是目标的名字，但它是**另一个具名可交互控件**的子孙：同框换按钮之后，
     // 命中的往往是新按钮里的文字（Text），而它的外框和旧按钮完全重合——只看
     // 「小块整个落在目标框里」会放行。0.30.65 的 A3 真机样本就是这么按到了 B。
-    if (name.length > 0 && name !== wanted) {
+    // 列表行（TreeItem / ListItem）也在这张表里：同一位置换成另一行是同样的情形。
+    if (name.length > 0 && !sameNameTolerant(name, wanted)) {
       const foreignOwner = ancestors.find((entry) => {
         const type = String(entry?.type ?? '')
         const ownerName = typeof entry?.name === 'string' ? entry.name.trim() : ''
-        return ownerName.length > 0 && CONTROL_HIT_TYPES.has(type) && ownerName !== wanted
+        if (ownerName.length === 0) return false
+        if (!CONTROL_HIT_TYPES.has(type) && !IDEMPOTENT_HIT_TYPES.has(type)) return false
+        return !sameNameTolerant(ownerName, wanted)
       })
       if (foreignOwner !== undefined) return 'different'
     }
     // 名字不同的具名控件：**可操作**的一律算冲突；不可操作的那些（Chromium 常把按钮
     // 报成 Group/Pane，WinForms 的按钮也报 Pane）只有「明显小于目标、整块塞在里面」
     // 才当子元素放行——同框替换必然不满足这个，于是也能拦住。
-    if (name.length > 0 && name !== wanted) {
+    if (name.length > 0 && !sameNameTolerant(name, wanted)) {
       if (CONTROL_HIT_TYPES.has(kind)) return 'different'
       const strictlyInside = rect.x > expected.x + 2 && rect.y > expected.y + 2
         && rect.x + rect.width < expected.x + expected.width - 2
