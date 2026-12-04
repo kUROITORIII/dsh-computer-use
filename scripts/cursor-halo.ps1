@@ -300,15 +300,16 @@ public static class DshHalo {
     // consumed: a half-written append is left for the next tick instead of being matched
     // against a truncated line. Two presses inside the same 33 ms tick are both seen.
     static bool LogPulse() {
+        // Cheap existence check first: before the first click this file does not exist,
+        // and FileInfo.Length would throw every tick (30 times a second).
+        if (!File.Exists(clickLog)) return false;
         long length;
         try { length = new FileInfo(clickLog).Length; } catch { return false; }
         if (length < logReadPos) logReadPos = 0;          // truncated or replaced
         if (length == logReadPos) return false;
-        // Fell far behind (a stall): replaying the backlog would ripple for old presses,
-        // so keep only the newest few KB, and start after the next LF so a line or a UTF-8
-        // character is never entered in the middle (LF is ASCII, it cannot occur inside one).
-        bool midLine = false;
-        if (length - logReadPos > 65536L) { logReadPos = length - 4096L; midLine = true; }
+        // Fell far behind (a stall): skip to the end instead of replaying old presses.
+        // Appends are whole lines, so ending exactly at length stays on a line boundary.
+        if (length - logReadPos > 65536L) { logReadPos = length; return false; }
         try {
             using (FileStream fs = new FileStream(clickLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                 fs.Seek(logReadPos, SeekOrigin.Begin);
@@ -317,20 +318,12 @@ public static class DshHalo {
                 byte[] buffer = new byte[take];
                 int read = fs.Read(buffer, 0, take);
                 if (read <= 0) return false;
-                int start = 0;
-                if (midLine) {
-                    int lf = Array.IndexOf(buffer, (byte)10, 0, read);
-                    if (lf < 0) { logReadPos += read; return false; }
-                    start = lf + 1;
-                    logReadPos += start;
-                }
-                int count = read - start;
-                if (count <= 0) return false;
-                string text = Encoding.UTF8.GetString(buffer, start, count);
-                int cut = text.LastIndexOf('\n');
-                if (cut < 0) return false;                 // no whole line yet
-                string whole = text.Substring(0, cut + 1);
-                logReadPos += Encoding.UTF8.GetByteCount(whole);
+                // Advance on BYTES, not on a re-encoded string: one invalid UTF-8 sequence
+                // would otherwise shift every later read by a byte or two.
+                int lastLf = Array.LastIndexOf(buffer, (byte)10, read - 1, read);
+                if (lastLf < 0) return false;              // no whole line yet
+                string whole = Encoding.UTF8.GetString(buffer, 0, lastLf + 1);
+                logReadPos += lastLf + 1;
                 foreach (string line in whole.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
                     if (IsPressRecord(line.TrimEnd('\r'))) return true;
                 }

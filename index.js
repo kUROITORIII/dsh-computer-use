@@ -4823,7 +4823,7 @@ export function apply(ctx, config) {
       // （保守：当作落点正确、不触发重试），只有日志口径变了。
       // 0.30.46：host 现在一次读全光标并明确回报成功与否（`cursor` 字段），或整块缺席。
       // 缺席 = 没测到，不是「光标在 (0,0)」——不再拿请求点顶替。
-      const cursorAfter = first?.cursor !== undefined
+      const cursorAfter = first?.cursor != null
         ? first.cursor
         : (Number.isInteger(first?.cursorX) && Number.isInteger(first?.cursorY)
           ? { x: first.cursorX, y: first.cursorY }
@@ -4833,13 +4833,16 @@ export function apply(ctx, config) {
         : undefined
       // 第一下的「按下前指针」和「按下时刻」都读宿主逐下记的那一条。旧写法是复制整组的第一条
       // 并拿 tookMs 反推，和实测差一个连击的时长；中途被停时整组的 cursor 是拒绝那一下的读数。
-      const cursorBeforeDown = firstPressRecord?.cursorBeforeDown !== undefined
+      const cursorBeforeDown = firstPressRecord?.cursorBeforeDown != null
         ? firstPressRecord.cursorBeforeDown
-        : (first?.cursorBeforeDown === undefined ? undefined : first.cursorBeforeDown)
-      // 第一下的落点取「第一下按下之后」的实测位置（presses[0].cursor）——整组结束时的
-      // cursor 是三下都按完才测的，拿它当第一下的落点会把后面几下的位移算到第一下头上。
-      const firstPressCursor = firstPressRecord?.cursor
-      const abortedMidGroup = first?.aborted === 'cursor-moved'
+        : (first?.cursorBeforeDown == null ? undefined : first.cursorBeforeDown)
+      // 第一下的落点取宿主在**按下之前**那一次采样（presses[0].cursorBeforeDown）：
+      // 按下之后的 cursor 可能已经被别人接手（真机抢针样本里它读到的是抢针后的位置），
+      // 而整组结束时的 cursor 又是三下都按完才测的。没有按下前采样时才退到按下之后。
+      const firstPressCursor = firstPressRecord?.cursorBeforeDown != null
+        ? firstPressRecord.cursorBeforeDown
+        : (firstPressRecord?.cursor != null ? firstPressRecord.cursor : undefined)
+      const abortedMidGroup = Number.isInteger(first?.abortedAtPress)
       const landedCursor = firstPressCursor !== undefined
         ? firstPressCursor
         : (abortedMidGroup ? undefined : cursorAfter)
@@ -4977,7 +4980,9 @@ export function apply(ctx, config) {
       for (let i = 1; i < groupPresses.length; i += 1) {
         const press = groupPresses[i] ?? {}
         const seq = clickSeq += 1
-        const pressLanded = press.cursor !== undefined ? { x: press.cursor.x, y: press.cursor.y } : undefined
+        // 与首下同一口径：按下之前的采样才是这一下的落点。
+        const pressPoint = press.cursorBeforeDown != null ? press.cursorBeforeDown : press.cursor
+        const pressLanded = pressPoint != null ? { x: pressPoint.x, y: pressPoint.y } : undefined
         const pressMissed = expected !== undefined && pressLanded !== undefined
           && !pointInRect(pressLanded.x, pressLanded.y, expected)
         const at = typeof press.atUtc === 'string'
@@ -5019,13 +5024,17 @@ export function apply(ctx, config) {
         }
       }
       // 连击中途被宿主停下（每一下按下前都核了指针）：前面几下照实记，
-      // 被拒的那一下记 pressed:0；不重放整组。
-      const partialAbort = first?.aborted === 'cursor-moved' && groupPresses.length > 0
-        && Number.isInteger(first?.abortedAtPress)
+      // 被拒的那一下记 pressed:0；不重放整组。判定按「实际完成数少于请求数」，
+      // 不靠原因字符串——宿主把「读不到光标」改报成别的名字也不会退回照报成功。
+      const partialAbort = Number.isInteger(first?.abortedAtPress)
+        && Array.isArray(first?.presses)
+        && first.presses.length === first.abortedAtPress
+        && first.presses.length < clicks
       if (partialAbort) {
         const seq = clickSeq += 1
+        const abortReason = typeof first.aborted === 'string' ? first.aborted : 'cursor-moved'
         logClick({
-          at: new Date().toISOString(),
+          at: typeof first.abortedAtUtc === 'string' ? first.abortedAtUtc : new Date().toISOString(),
           agent: exec.agent?.id ?? '',
           input,
           attempt: 1,
@@ -5034,14 +5043,16 @@ export function apply(ctx, config) {
           expected,
           requested: { x: mapped.screenX, y: mapped.screenY },
           pressed: 0,
-          aborted: 'cursor-moved',
+          aborted: abortReason,
           abortedAtPress: first.abortedAtPress,
-          cursor: first.cursor,
+          cursor: first.cursor == null ? undefined : first.cursor,
           guardAt: first.guardAt,
           clickSeq: seq,
         })
-        notes.push(`⚠ 连击在第 ${first.abortedAtPress + 1} 下之前被停下：指针没停在目标上`
-          + `（实测 ${first.cursor?.x ?? '?'},${first.cursor?.y ?? '?'}）——`
+        const abortWhy = abortReason === 'cursor-unknown'
+          ? '读不到光标位置，没法确认指针还停在目标上'
+          : `指针没停在目标上（实测 ${first.cursor?.x ?? '?'},${first.cursor?.y ?? '?'}）`
+        notes.push(`⚠ 连击在第 ${first.abortedAtPress + 1} 下之前被停下：${abortWhy}——`
           + `前面 ${groupPresses.length} 下已经按下，这一下没有按；不会自动重放整组。`)
       }
       let retried = false

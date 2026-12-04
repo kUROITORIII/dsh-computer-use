@@ -1643,14 +1643,18 @@ function Invoke-Click($argsIn) {
     $presses = New-Object System.Collections.ArrayList
     $abortedAtPress = -1
     $abortCursor = $null
+    $abortReason = 'cursor-moved'
     for ($i = 0; $i -lt $clicks; $i++) {
         $beforePress = $null
         if ($null -ne $argsIn.guardAt) {
             # 一次采样同时用于核对和回报：核对通过后再读一次，读到的是核对之后才发生的位置，
             # 那一下可能已经偏离，回报里却看不出来。
             $gp = Get-CursorPoint
-            $ok = $null -ne $gp
-            if ($ok) { $ok = ([Math]::Abs($gp.x - $gx) -le $tol) -and ([Math]::Abs($gp.y - $gy) -le $tol) }
+            if ($null -eq $gp) {
+                # 读不到光标不等于「指针离开了」：原因要分开，上层才知道该说哪句话。
+                $abortedAtPress = $i; $abortCursor = $null; $abortReason = 'cursor-unknown'; break
+            }
+            $ok = ([Math]::Abs($gp.x - $gx) -le $tol) -and ([Math]::Abs($gp.y - $gy) -le $tol)
             if (-not $ok) { $abortedAtPress = $i; $abortCursor = $gp; break }
             $beforePress = $gp
         } else {
@@ -1658,7 +1662,7 @@ function Invoke-Click($argsIn) {
         }
         $entry = [ordered]@{
             atMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
-            atUtc = [DateTime]::UtcNow.ToString('o')
+            atUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + 'Z'
         }
         if ($null -ne $beforePress) { $entry.cursorBeforeDown = $beforePress }
         [DshWin]::Button($down)
@@ -1673,13 +1677,15 @@ function Invoke-Click($argsIn) {
         # 已经发出的那几下照实回报；被拒的那一下由上层记成 pressed:0。
         $partial = [ordered]@{
             acted = $(if ($presses.Count -gt 0) { 'click' } else { 'none' })
-            aborted = 'cursor-moved'
+            aborted = $abortReason
             abortedAtPress = $abortedAtPress
+            abortedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + 'Z'
             x = $x; y = $y; button = $button; clicks = $clicks
-            cursor = $abortCursor
             guardAt = [ordered]@{ x = $gx; y = $gy; tolerance = $tol }
             tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
         }
+        # 读不到光标就不给这个字段：给 null 会让上层把「没测到」当成一个坐标。
+        if ($null -ne $abortCursor) { $partial.cursor = $abortCursor }
         if ($presses.Count -gt 0) { $partial.presses = $presses }
         return $partial
     }
@@ -1688,11 +1694,11 @@ function Invoke-Click($argsIn) {
     $after = Get-CursorPoint
     $result = [ordered]@{
         acted = 'click'; x = $x; y = $y; button = $button; clicks = $clicks
-        cursor = $after
         cursorBeforeDown = $before
         tookMs = [int]([DateTime]::UtcNow - $started).TotalMilliseconds
     }
     if ($null -ne $after) {
+        $result.cursor = $after
         $result.cursorX = $after.x
         $result.cursorY = $after.y
     }
